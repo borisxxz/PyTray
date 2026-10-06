@@ -26,6 +26,7 @@ import os
 import sys
 import queue
 import threading
+import time
 import ctypes
 from ctypes import wintypes
 
@@ -292,6 +293,7 @@ _KEY_ALIAS = {
     "left ctrl": "ctrl", "right ctrl": "ctrl",
     "left alt": "alt", "right alt": "alt",
     "left shift": "shift", "right shift": "shift",
+    "alt gr": "alt",  # 部分布局下右 Alt 的键名是 alt gr
 }
 _CAP_NAMES = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "win": "Win"}
 _LANG_BY_LABEL = {"中文": "zh", "English": "en"}
@@ -449,6 +451,10 @@ def _window_icon_image(hwnd: int) -> "Image.Image":
 def minimize_foreground() -> None:
     """热键回调：把前台窗口收进托盘。
 
+    在 keyboard 的事件处理线程里同步执行，只做微秒级筛选；对目标窗口的
+    同步消息(ShowWindow、图标查询单键最多 150ms)全部交给 _tray_window
+    工作线程，避免繁忙窗口拖慢全局按键事件队列。
+
     测试旁路：启动时 PYTRAY_TEST_HWND 合法则收起该窗口而非前台窗口，
     避开自动化里 SetForegroundWindow 被系统拒绝、回调读到别的窗口的竞态。
     """
@@ -477,7 +483,11 @@ def minimize_foreground() -> None:
     with _lock:
         if hwnd in _window_icons:
             return  # 已在托盘中
+    threading.Thread(target=_tray_window, args=(hwnd,), daemon=True).start()
 
+
+def _tray_window(hwnd: int) -> None:
+    """收起窗口的慢速部分，minimize_foreground 的工作线程目标。"""
     # 先最小化再隐藏(RBTray 同款顺序，保证任务栏/窗口状态机干净)
     user32.ShowWindow(hwnd, SW_MINIMIZE)
     user32.ShowWindow(hwnd, SW_HIDE)
@@ -504,8 +514,10 @@ def minimize_foreground() -> None:
         menu=menu,
     )
     with _lock:
+        if hwnd in _window_icons:
+            return  # 竞态兜底：丢弃后建的图标(未 run，无需 stop)
         _window_icons[hwnd] = icon
-    icon.run_detached()  # 独立线程跑，不阻塞热键回调
+    icon.run_detached()  # 独立线程跑
     _ui(_refresh_windows_list)
 
 
@@ -546,10 +558,38 @@ def close_hidden_window(hwnd: int) -> None:
     threading.Thread(target=worker, daemon=True).start()
 
 
+def _sweep_ghost_keys() -> None:
+    """清掉 keyboard 全局按下状态表里的幽灵按键。
+
+    锁屏/全屏游戏/RDP 断开/睡眠唤醒等场景会吞掉 KEY_UP 事件，对应键便
+    永远留在 keyboard._pressed_events 里；而 add_hotkey 要求当前按下的键
+    与注册组合精确匹配，一个幽灵键就足以让热键整体失效。按住超过 10
+    分钟的键必然是幽灵(没人真按那么久)，参照 stash_state 的做法：先清
+    表、再注入一次抬起(注入孤儿 KEY_UP 对系统无害)。
+    """
+    events = getattr(keyboard, "_pressed_events", None)
+    lock = getattr(keyboard, "_pressed_events_lock", None)
+    if events is None or lock is None:
+        return
+    now = time.time()
+    with lock:
+        stale = [sc for sc, ev in events.items() if now - ev.time > 600]
+        for sc in stale:
+            del events[sc]
+    os_keyboard = getattr(keyboard, "_os_keyboard", None)
+    if os_keyboard is not None:
+        for sc in stale:
+            try:
+                os_keyboard.release(sc)
+            except Exception:
+                pass  # 注入失败也无妨，状态表已清
+
+
 def _janitor() -> None:
-    """窗口自行退出或自行重新显示时，摘掉残留托盘图标。"""
+    """窗口自行退出或自行重新显示时，摘掉残留托盘图标；顺带清扫幽灵按键。"""
     while True:
         _sleep(15)
+        _sweep_ghost_keys()
         with _lock:
             stale = [hwnd for hwnd in _window_icons
                      if not user32.IsWindow(hwnd) or user32.IsWindowVisible(hwnd)]
@@ -626,6 +666,9 @@ def _start_capture() -> None:
 
 def _capture_worker() -> None:
     _unregister_hotkey()  # 录制期间旧热键不生效，避免误收前台窗口
+    # read_hotkey 的返回值 = 全局按下状态表 + 刚放开的键；先清掉幽灵按键，
+    # 否则录制结果会拼进残留键、报"未知修饰键"。
+    keyboard.stash_state()
     try:
         combo = keyboard.read_hotkey(suppress=False)
     except Exception:

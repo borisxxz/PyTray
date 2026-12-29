@@ -668,12 +668,21 @@ def _capture_worker() -> None:
     _unregister_hotkey()  # 录制期间旧热键不生效，避免误收前台窗口
     # read_hotkey 的返回值 = 全局按下状态表 + 刚放开的键；先清掉幽灵按键，
     # 否则录制结果会拼进残留键、报"未知修饰键"。
-    keyboard.stash_state()
     try:
+        keyboard.stash_state()
         combo = keyboard.read_hotkey(suppress=False)
     except Exception:
         combo = ""
     _ui(lambda: _capture_done(combo or ""))
+
+
+def _restore_hotkey() -> None:
+    """录制前可能因冲突未启用旧组合，录制期间也可能被占用。"""
+    free, why = probe_hotkey(*parse_hotkey(current_hotkey))
+    if free:
+        _register_hotkey()
+    else:
+        _set_hint(_("occupied", current_hotkey, why), color=DANGER)
 
 
 def _capture_done(combo: str) -> None:
@@ -682,12 +691,12 @@ def _capture_done(combo: str) -> None:
     if combo in ("", "esc", "escape"):
         _render_hotkey(current_hotkey)
         _set_hint(_("canceled"), auto_clear=True)
-        _register_hotkey()
+        _restore_hotkey()
         return
     if combo == current_hotkey:
         _render_hotkey(current_hotkey)
         _set_hint(_("unchanged"), auto_clear=True)
-        _register_hotkey()
+        _restore_hotkey()
         return
     try:
         mods, vk = parse_hotkey(combo)
@@ -702,7 +711,7 @@ def _capture_done(combo: str) -> None:
             return
         _render_hotkey(current_hotkey)
         _set_hint(_("conflict", combo, why), color=DANGER)
-    _register_hotkey()
+    _restore_hotkey()
 
 
 # ---------------------------------------------------------------- 配置

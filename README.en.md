@@ -171,7 +171,11 @@ venv\Scripts\python.exe tests\test_units.py
 venv\Scripts\python.exe tests\smoke_test.py
 ```
 
-Unit tests cover hotkey parsing and mark-color parsing. The smoke test covers
+Unit tests cover hotkey and color parsing, capture failures, and hotkey cleanup.
+If you cancel recording or the new shortcut is unavailable, PyTray checks the
+old shortcut again and leaves it disabled if another app has registered it.
+
+The smoke test covers
 startup, main window visibility, minimize-to-tray, and hotkey minimization of
 a target window.
 

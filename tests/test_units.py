@@ -6,10 +6,12 @@
 import os
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hotkey_probe import parse_hotkey  # noqa: E402
+import pytray  # noqa: E402
 from pytray import _parse_color  # noqa: E402
 
 
@@ -63,6 +65,68 @@ class TestParseHotkey(unittest.TestCase):
             parse_hotkey("ctrl+alt+notakey")
         with self.assertRaises(ValueError):
             parse_hotkey("ctrl+shift+ctrl")  # 主键不能是修饰键
+
+
+class TestCapture(unittest.TestCase):
+    def setUp(self):
+        self.keys = Mock()
+        self.probe = Mock(return_value=(False, "busy"))
+        state = patch.multiple(
+            pytray, create=True, keyboard=self.keys, probe_hotkey=self.probe,
+            current_hotkey="alt+shift+f9", hotkey_handler=None,
+            capture_btn=Mock(), _set_hint=Mock(), _render_hotkey=Mock(),
+            _save_config=Mock(), _ui=lambda fn: fn(),
+        )
+        state.start()
+        self.addCleanup(state.stop)
+
+    def test_quit_releases_binding_and_restores_only_hidden_windows(self):
+        pytray.hotkey_handler = old = object()
+        icons = [Mock(), Mock(), Mock()]
+        windows = dict(enumerate(icons, start=1))
+        api = Mock()
+        api.IsWindow.side_effect = lambda hwnd: hwnd != 3
+        api.IsWindowVisible.side_effect = lambda hwnd: hwnd == 2
+        tray = Mock()
+        with patch.multiple(pytray, _window_icons=windows, user32=api, app_icon=tray), \
+                patch.object(pytray, "os") as fake_os:
+            pytray.quit_app()
+            fake_os._exit.assert_called_once_with(0)
+        self.assertEqual(windows, {})
+        for icon in icons:
+            icon.stop.assert_called_once_with()
+        tray.stop.assert_called_once_with()
+        api.SetForegroundWindow.assert_called_once_with(1)
+        self.keys.remove_hotkey.assert_called_once_with(old)
+        self.assertIsNone(pytray.hotkey_handler)
+
+    def test_occupied_old_combo_stays_disabled(self):
+        for combo in ("esc", "alt+shift+f9", "f9", "ctrl+alt+t"):
+            with self.subTest(combo=combo):
+                pytray._capture_done(combo)
+                self.keys.add_hotkey.assert_not_called()
+                self.assertIsNone(pytray.hotkey_handler)
+                pytray._save_config.assert_not_called()
+
+    def test_recheck_after_capture_conflict(self):
+        self.probe.side_effect = [(False, "busy"), (True, "")]
+        pytray._capture_done("ctrl+alt+t")
+        self.keys.add_hotkey.assert_called_once_with("alt+shift+f9", pytray.minimize_foreground)
+        pytray._save_config.assert_not_called()
+
+    def test_stash_failure_recovers_button_and_binding(self):
+        pytray.hotkey_handler = old = object()
+        self.probe.return_value = (True, "")
+        self.keys.stash_state.side_effect = OSError("unavailable")
+        pytray._capture_worker()
+        self.keys.remove_hotkey.assert_called_once_with(old)
+        self.keys.read_hotkey.assert_not_called()
+        self.keys.add_hotkey.assert_called_once_with("alt+shift+f9", pytray.minimize_foreground)
+        self.assertEqual(pytray.capture_btn.configure.call_args.kwargs["state"], "normal")
+        pytray._unregister_hotkey()
+        pytray._unregister_hotkey()
+        self.assertEqual(self.keys.remove_hotkey.call_count, 2)
+        self.keys.remove_hotkey.assert_called_with(self.keys.add_hotkey.return_value)
 
 
 if __name__ == "__main__":

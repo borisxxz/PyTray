@@ -90,6 +90,8 @@ venv\Scripts\pythonw.exe pytray.py
 
 返回码 `0` 表示请求已发送，恢复和退出会异步完成。`1` 表示没有兼容实例，`2` 表示带有多余参数，`3` 表示系统或权限错误。窗口无响应时恢复可能延迟。命令不会按进程名强制终止程序。
 
+如果仍有窗口未能恢复，PyTray 会继续恢复其余窗口并保持运行。打开主界面可查看剩余窗口，点击“恢复”重试，也可以再次请求退出。
+
 实现参考 Microsoft Learn 的[内核对象命名空间](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)和[同步对象访问权限](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights)。
 
 > **探测局限**：能检出 RegisterHotKey 类占用；AutoHotkey 等低级键盘钩子类热键

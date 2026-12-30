@@ -97,6 +97,8 @@ Run `PyTray.exe --exit` or `python pytray.py --exit` on its own. The client does
 
 Exit codes are `0` for a request sent (completion is asynchronous), `1` for no compatible listener, `2` for extra arguments and `3` for a Windows or access error. A blocked window may delay restoration. The client never terminates a process by name.
 
+If a window stays hidden, PyTray continues restoring the others and keeps running. Open the main window to retry Restore for the remaining entries, or request Quit again.
+
 Implementation references from Microsoft Learn include [kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces) and [synchronization object access rights](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights).
 
 > **Detection limits**: RegisterHotKey-style conflicts are detected; hotkeys

@@ -31,7 +31,7 @@ import ctypes
 from ctypes import wintypes
 
 import customtkinter as ctk
-from tkinter import font as tkfont
+from tkinter import Frame, Misc, font as tkfont
 
 import keyboard
 import pystray
@@ -49,24 +49,24 @@ CONFIG_PATH = os.path.join(APP_DIR, "pytray.json")
 DEFAULT_HOTKEY = "alt+shift+f9"
 ERROR_ALREADY_EXISTS = 183
 
-# ---- 设计令牌（深色 / Win11 风格；品牌蓝与托盘图标一致）
-BG          = "#202020"  # 窗口背景
-CARD        = "#2B2B2B"  # 卡片
-ROW_HOVER   = "#323232"  # 列表行悬停
-CTRL_BG     = "#3A3A3A"  # 次按钮填充
-CTRL_HOVER  = "#454545"
-KEYCAP      = "#333333"  # 键帽底
-ACCENT      = "#1E78D7"  # 品牌填充(按钮用，不做文字色)
-ACCENT_H    = "#2F88E8"
-ACCENT_TXT  = "#4C9BE8"  # 品牌文字色(对比度达标)
-DANGER      = "#E87878"
+# ---- 设计令牌（深色 / Win11 风格；蓝灰底与青绿色操作区）
+BG          = "#101920"  # 窗口背景
+CARD        = "#1B2932"  # 卡片
+ROW_HOVER   = "#243B47"  # 列表行悬停
+CTRL_BG     = "#334B57"  # 次按钮填充
+CTRL_HOVER  = "#42616E"
+KEYCAP      = "#293F4D"  # 键帽底
+ACCENT      = "#126D66"  # 品牌填充(按钮用，不做文字色)
+ACCENT_H    = "#107970"
+ACCENT_TXT  = "#72E8D4"  # 品牌文字色(对比度达标)
+DANGER      = "#FF9E98"
 DANGER_H    = "#3D2426"
 DANGER_EDGE = "#5C3234"
-GHOST_EDGE  = "#4A4A4A"
-GHOST_HOVER = "#333333"
+GHOST_EDGE  = "#73909E"
+GHOST_HOVER = "#293F4D"
 TEXT_1      = "#FFFFFF"
-TEXT_2      = "#C8C8C8"
-TEXT_3      = "#9B9B9B"
+TEXT_2      = "#D1E3EB"
+TEXT_3      = "#ACBFCA"
 
 ctk.set_appearance_mode("dark")
 
@@ -89,7 +89,13 @@ _LANGS = {
         "conflict": "“{}” {}，请换一个组合",
         "bind_error": "无法启用热键 {}，请尝试其他组合",
         "occupied": "热键 {} {}，未生效——请点\"修改热键\"换一个",
-        "list_title": "已收进托盘的窗口",
+        "list_title": "托盘窗口",
+        "filter": "查找  Ctrl+F",
+        "reset": "清空",
+        "edit": "标记",
+        "no_match": "没有匹配的窗口",
+        "search_help": "按标题或临时名称查找，Esc 清空",
+        "single": "按 Enter 恢复此窗口",
         "empty_1": "暂无收起的窗口",
         "empty_2": "在前台窗口按 {} 即可收进托盘",
         "restore": "恢复",
@@ -117,7 +123,7 @@ _LANGS = {
         "mark_not_in_tray": "窗口已不在托盘，标记未保存",
     },
     "en": {
-        "subtitle": "Minimize any window to the system tray",
+        "subtitle": "Window manager",
         "hotkey": "TRAY HOTKEY",
         "change": "Change Hotkey",
         "recording": "Recording…",
@@ -131,6 +137,12 @@ _LANGS = {
         "bind_error": "Could not activate {}. Try another combination.",
         "occupied": "Hotkey {} {} is not active — click \"Change Hotkey\"",
         "list_title": "Windows in tray",
+        "filter": "Find  Ctrl+F",
+        "reset": "Clear",
+        "edit": "Mark",
+        "no_match": "No matching windows",
+        "search_help": "Find by title or alias. Esc clears the search.",
+        "single": "Press Enter to restore this window",
         "empty_1": "No windows in tray",
         "empty_2": "Press {} on any window to minimize it to the tray",
         "restore": "Restore",
@@ -508,6 +520,8 @@ def _tray_window(hwnd: int) -> None:
         pystray.MenuItem(_("restore"), on_restore, default=True),  # 左键单击即触发
         pystray.MenuItem(_("mark"), lambda *_: _ui(lambda: _open_mark_dialog(hwnd))),
         pystray.MenuItem(_("close"), on_close),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(_("tray_quit"), lambda *_: _ui(quit_app)),
     )
     icon = pystray.Icon(
         name=f"pytray-{hwnd}",
@@ -527,9 +541,11 @@ def restore_window(hwnd: int) -> None:
     """恢复窗口；临时标记保留（粘性），下次收起仍生效。"""
     with _lock:
         icon = _window_icons.pop(hwnd, None)
-    if icon:
-        icon.stop()
+    if not icon:
+        return  # A stale row must never show an unrelated window.
+    icon.stop()
     if not user32.IsWindow(hwnd):
+        _ui(_refresh_windows_list)
         return  # 窗口已销毁(进程退出了)，仅清掉图标
     user32.ShowWindow(hwnd, SW_RESTORE)
     user32.ShowWindow(hwnd, SW_SHOW)
@@ -542,8 +558,16 @@ def close_hidden_window(hwnd: int) -> None:
     若 2 秒后窗口仍存活(如弹了"是否保存"对话框)，保留图标让用户能恢复——
     与 RBTray 行为一致。"""
 
+    with _lock:
+        target = _window_icons.get(hwnd)
+    if target is None:
+        return
+
     def worker() -> None:
-        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        with _lock:
+            if _window_icons.get(hwnd) is not target:
+                return
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         for _ in range(20):
             if not user32.IsWindow(hwnd):
                 break
@@ -551,6 +575,8 @@ def close_hidden_window(hwnd: int) -> None:
         if user32.IsWindow(hwnd):
             return
         with _lock:
+            if _window_icons.get(hwnd) is not target:
+                return
             icon = _window_icons.pop(hwnd, None)
             _window_marks.pop(hwnd, None)
         if icon:
@@ -761,7 +787,14 @@ def _render_hotkey(combo: str) -> None:
     """热键键帽组：[Alt] + [Shift] + [F9]。"""
     for w in hotkey_caps_box.winfo_children():
         w.destroy()
-    for i, part in enumerate(combo.split("+")):
+    parts = combo.split("+")
+    if len(parts) >= 4 or len(combo) > 18:
+        # Reserve room for Change Hotkey even at the minimum window width.
+        text = " + ".join(_CAP_NAMES.get(part, part.upper()) for part in parts)
+        ctk.CTkLabel(hotkey_caps_box, text=text, font=FONT_CARD, text_color=TEXT_1,
+                     wraplength=224, justify="left", anchor="w").pack(anchor="w")
+        return
+    for i, part in enumerate(parts):
         if i:
             ctk.CTkLabel(hotkey_caps_box, text="+", width=14,
                          text_color=TEXT_3, font=FONT_CAP).pack(side="left")
@@ -785,9 +818,30 @@ def _set_hint(text: str, color: str = TEXT_2, auto_clear: bool = False) -> None:
 def _ellipsize(text: str, font, max_px: int) -> str:
     if font.measure(text) <= max_px:
         return text
-    while text and font.measure(text + "…") > max_px:
-        text = text[:-1]
-    return text + "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid] + "…") <= max_px:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "…"
+
+
+def _fit_title(label, name, pixels):
+    scale = ctk.ScalingTracker.get_widget_scaling(label)
+    font = tkfont.Font(font=FONT_BODY.create_scaled_tuple(scale))
+    label.configure(text=_ellipsize(name, font, max(1, pixels - 4)))
+
+
+def _tab_button(button):
+    # CTkButton routes bind() to the inner label/canvas. Focus belongs to the frame.
+    original = button.cget("border_width"), button.cget("border_color")
+    Frame.configure(button, takefocus=True)
+    Misc.bind(button, "<FocusIn>", lambda event: button.configure(border_width=2, border_color=ACCENT_TXT), add=True)
+    Misc.bind(button, "<FocusOut>", lambda event: button.configure(border_width=original[0], border_color=original[1]), add=True)
+    Misc.bind(button, "<Return>", lambda event: button.invoke(), add=True)
+    Misc.bind(button, "<space>", lambda event: button.invoke(), add=True)
 
 
 def _set_window_mark(hwnd: int, name: "str | None", color: "str | None") -> bool:
@@ -884,7 +938,7 @@ def _open_mark_dialog(hwnd: int) -> None:
         preview.configure(text_color=color or TEXT_3)
         repaint_selection()
 
-    def on_custom(*_):
+    def on_custom(*unused):
         if not custom_var.get().strip():
             state["invalid"] = False
             err_lbl.configure(text="")
@@ -900,7 +954,7 @@ def _open_mark_dialog(hwnd: int) -> None:
             state["invalid"] = True
             err_lbl.configure(text=_("mark_invalid"))
 
-    custom_entry.bind("<KeyRelease>", on_custom)
+    custom_var.trace_add("write", on_custom)
 
     for i, c in enumerate(_PRESET_COLORS):
         btn = ctk.CTkButton(palette, text="", width=30, height=30, corner_radius=15,
@@ -916,7 +970,7 @@ def _open_mark_dialog(hwnd: int) -> None:
     swatches.append((clear_btn, None))
 
     # ---- 保存 / 清除 / 取消
-    def do_save(*_):
+    def do_save(*unused):
         if state["invalid"] and custom_var.get().strip():
             err_lbl.configure(text=_("mark_invalid"))
             return
@@ -945,6 +999,9 @@ def _open_mark_dialog(hwnd: int) -> None:
                   border_color=GHOST_EDGE, hover_color=GHOST_HOVER, text_color=TEXT_2,
                   command=win.destroy).pack(side="right", padx=(0, 8))
 
+    for control in btn_row.winfo_children():
+        if isinstance(control, ctk.CTkButton):
+            _tab_button(control)
     win.bind("<Escape>", lambda _e: win.destroy())
     name_entry.bind("<Return>", do_save)
     custom_entry.bind("<Return>", do_save)
@@ -958,60 +1015,110 @@ def _open_mark_dialog(hwnd: int) -> None:
     win.after(80, win.grab_set)  # 延迟抓焦点，规避 Toplevel 刚创建时 grab 失败
 
 
+_rows = {}
+
+
+def _matches(query: str) -> list[int]:
+    needle = query.strip().casefold()
+    return [hwnd for hwnd, (_, title, alias) in _rows.items()
+            if needle in title.casefold() or needle in alias.casefold()]
+
+
+def _focus_search(event) -> str:
+    if capture_btn.cget("state") == "normal":
+        find_entry.focus_set()
+        find_entry.select_range(0, "end")
+    return "break"
+
+
+def _restore_match(event) -> str:
+    query = find_var.get()
+    matches = _matches(query)
+    if query.strip() and len(matches) == 1 and capture_btn.cget("state") == "normal":
+        restore_window(matches[0])
+        find_var.set("")
+    return "break"
+
+
+def _filter_rows(*unused) -> None:
+    query = find_var.get()
+    matches = set(_matches(query))
+    total = len(_rows)
+    badge_lbl.configure(text=f"{len(matches)} / {total}" if query.strip() else str(total))
+    unique = query.strip() and len(matches) == 1
+    search_help.configure(text=_("single" if unique else "search_help"))
+    clear_btn.configure(state="normal" if query else "disabled")
+    empty_label.pack_forget()
+    for hwnd, (row, title, alias) in _rows.items():
+        row.pack_forget()
+        if hwnd in matches:
+            row.pack(fill="x", padx=4, pady=1)
+    if total and not matches:
+        empty_label.pack(pady=16)
+
+
 def _refresh_windows_list() -> None:
     """重建"已收进托盘的窗口"列表（仅在主线程调用）。"""
+    global empty_label
     with _lock:
         hwnds = sorted(_window_icons)
-    badge_lbl.configure(text=str(len(hwnds)))
+    _rows.clear()
     for w in list_frame.winfo_children():
         w.destroy()
     _img_keep.clear()
+    empty_label = ctk.CTkLabel(list_frame, text=_("no_match"), font=FONT_BODY, text_color=TEXT_2)
     if not hwnds:
+        _filter_rows()
         wrap = ctk.CTkFrame(list_frame, fg_color="transparent")
         wrap.pack(expand=True, fill="both")
         ctk.CTkLabel(wrap, text=_("empty_1"), font=FONT_BODY,
                      text_color=TEXT_2).pack(pady=(40, 4))
         ctk.CTkLabel(wrap, text=_("empty_2", current_hotkey), font=FONT_CAP,
-                     text_color=TEXT_3).pack(pady=(0, 40))
+                     text_color=TEXT_3, wraplength=344).pack(pady=(0, 40))
         return
-    width = list_frame.winfo_width()
-    max_px = max(width - 290, 120) if width > 1 else 230  # 图标+色点+三个按钮+内边距；未就绪时兜底
     for hwnd in hwnds:
         mark = _get_mark(hwnd)
+        title = _window_title(hwnd)
+        alias = mark.get("name") or ""
         row = ctk.CTkFrame(list_frame, fg_color="transparent", corner_radius=6)
-        row.pack(fill="x", padx=4, pady=1)
+        _rows[hwnd] = (row, title, alias)
         pil = _window_icon_image(hwnd)
         img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(24, 24))
         _img_keep.append(img)
         icon_lbl = ctk.CTkLabel(row, image=img, text="", width=24)
-        icon_lbl.pack(side="left", padx=(10, 0), pady=9)
-        clickable = [row, icon_lbl]  # 整行可点=恢复；按钮除外防误触
+        icon_lbl.pack(side="left", padx=(8, 0), pady=9)
+        clickable = [row, icon_lbl]
         if mark.get("color"):
-            dot_lbl = ctk.CTkLabel(row, image=_color_dot(mark["color"]),
-                                   text="", width=14)
+            dot_lbl = ctk.CTkLabel(row, image=_color_dot(mark["color"]), text="", width=14)
             dot_lbl.pack(side="left", padx=(6, 0), pady=9)
             clickable.append(dot_lbl)
-        title_lbl = ctk.CTkLabel(
-            row, text=_ellipsize(_display_name(hwnd), FONT_BODY, max_px),
-            anchor="w", font=FONT_BODY, text_color=TEXT_1)
-        title_lbl.pack(side="left", padx=(10, 8), pady=9, fill="x", expand=True)
+        # Reserve action widths before allocating space for long titles.
+        actions = []
+        for key, action, width, bg, hover, text in (
+            ("restore", restore_window, 76, ACCENT, ACCENT_H, TEXT_1),
+            ("edit", _open_mark_dialog, 60, CTRL_BG, CTRL_HOVER, TEXT_1),
+            ("close", close_hidden_window, 60, "transparent", DANGER_H, DANGER),
+        ):
+            button = ctk.CTkButton(row, text=_(key), width=width, height=36,
+                                   font=FONT_CAP, fg_color=bg, hover_color=hover,
+                                   text_color=text, command=lambda h=hwnd, fn=action: fn(h))
+            _tab_button(button)
+            actions.append(button)
+        for button in reversed(actions):
+            button.pack(side="right", padx=(0, 6), pady=8)
+        name = (alias or title).replace("\n", " ").replace("\r", " ")
+        title_lbl = ctk.CTkLabel(row, text=name, width=1, anchor="w", font=FONT_BODY, text_color=TEXT_1)
+        title_lbl.pack(side="left", padx=8, fill="x", expand=True)
+        Misc.bind(title_lbl, "<Configure>", lambda e, l=title_lbl, n=name:
+                       _fit_title(l, n, e.width), add=True)
         clickable.append(title_lbl)
-        ctk.CTkButton(row, text=_("restore"), width=78, height=32, corner_radius=6,
-                      font=FONT_BODY, fg_color=CTRL_BG, hover_color=CTRL_HOVER,
-                      command=lambda h=hwnd: restore_window(h)).pack(side="right", padx=(0, 6), pady=9)
-        ctk.CTkButton(row, text=_("close"), width=78, height=32, corner_radius=6,
-                      font=FONT_BODY, fg_color="transparent", border_width=1,
-                      border_color=DANGER_EDGE, hover_color=DANGER_H, text_color=DANGER,
-                      command=lambda h=hwnd: close_hidden_window(h)).pack(side="right", padx=(0, 10), pady=9)
-        ctk.CTkButton(row, text="✎", width=40, height=32, corner_radius=6,
-                      font=FONT_BODY, fg_color=CTRL_BG, hover_color=CTRL_HOVER,
-                      text_color=TEXT_2,
-                      command=lambda h=hwnd: _open_mark_dialog(h)).pack(side="right", padx=(0, 6), pady=9)
         for w in row.winfo_children() + [row]:  # CTkFrame 无 hover，用事件模拟
             w.bind("<Enter>", lambda e, r=row: r.configure(fg_color=ROW_HOVER))
             w.bind("<Leave>", lambda e, r=row: r.configure(fg_color="transparent"))
         for w in clickable:
             w.bind("<Button-1>", lambda e, h=hwnd: restore_window(h))
+
+    _filter_rows()
 
 
 def _apply_lang(label: str) -> None:
@@ -1021,9 +1128,14 @@ def _apply_lang(label: str) -> None:
     _save_config()
     subtitle_lbl.configure(text=_("subtitle"))
     hotkey_name_lbl.configure(text=_("hotkey"))
-    capture_btn.configure(text=_("change"))
-    _set_hint("")
+    if capture_btn.cget("state") == "disabled":
+        capture_btn.configure(text=_("recording"))
+        _set_hint(_("hint_press"))
+    else:
+        capture_btn.configure(text=_("change"))
     list_title_lbl.configure(text=_("list_title"))
+    find_label.configure(text=_("filter"))
+    clear_btn.configure(text=_("reset"))
     footer_lbl.configure(text=_("footer"))
     quit_btn.configure(text=_("quit"))
     if app_icon:
@@ -1052,11 +1164,12 @@ def _on_unmap(event) -> None:
 
 def _build_gui() -> None:
     global root, subtitle_lbl, hotkey_name_lbl, hint_lbl, capture_btn
+    global find_label, clear_btn, find_entry, find_var, search_help
     global list_title_lbl, badge_lbl, footer_lbl, quit_btn, list_frame, hotkey_caps_box
     root = ctk.CTk(fg_color=BG)
     root.title("PyTray")
-    root.geometry("500x600")
-    root.minsize(470, 500)
+    root.geometry("610x650")
+    root.minsize(460, 530)
     root.protocol("WM_DELETE_WINDOW", hide_main_window)  # 点 × 也是收进托盘
     root.bind("<Unmap>", _on_unmap)
     try:
@@ -1096,7 +1209,7 @@ def _build_gui() -> None:
     inner = ctk.CTkFrame(card, fg_color="transparent")
     inner.pack(fill="x", padx=16, pady=(14, 0))
     left = ctk.CTkFrame(inner, fg_color="transparent")
-    left.pack(side="left")
+    left.pack(side="left", expand=True, fill="x")
     hotkey_name_lbl = ctk.CTkLabel(left, text=_("hotkey"), font=FONT_CAP,
                                    text_color=TEXT_3, anchor="w")
     hotkey_name_lbl.pack(anchor="w")
@@ -1107,9 +1220,10 @@ def _build_gui() -> None:
                                 corner_radius=6, font=FONT_BODY,
                                 fg_color=ACCENT, hover_color=ACCENT_H,
                                 command=_start_capture)
-    capture_btn.pack(side="right", pady=(12, 0))
+    capture_btn.pack(side="right", pady=(12, 0), before=left)
     hint_lbl = ctk.CTkLabel(card, text="", font=FONT_CAP, text_color=TEXT_2,
                             anchor="w", height=20)  # 固定高度防卡片跳动
+    hint_lbl.configure(wraplength=380, justify="left")
     hint_lbl.pack(fill="x", padx=16, pady=(8, 12))
 
     # ---- 已收窗口列表卡片
@@ -1123,12 +1237,33 @@ def _build_gui() -> None:
     badge_lbl = ctk.CTkLabel(title_row, text="0", fg_color=CTRL_BG, corner_radius=10,
                              width=30, height=22, font=FONT_NUM, text_color=TEXT_2)
     badge_lbl.pack(side="left", padx=(8, 0))
+    tools = ctk.CTkFrame(list_card, fg_color="transparent")
+    tools.pack(fill="x", padx=16, pady=(6, 0))
+    find_label = ctk.CTkLabel(tools, text=_("filter"), font=FONT_CAP, text_color=TEXT_2)
+    find_label.pack(side="left", padx=(0, 10))
+    find_var = ctk.StringVar(master=root)
+    find_entry = ctk.CTkEntry(tools, height=36, textvariable=find_var, font=FONT_BODY,
+                             border_color=GHOST_EDGE, fg_color=BG, text_color=TEXT_1)
+    clear_btn = ctk.CTkButton(tools, text=_("reset"), width=70, height=36,
+                              font=FONT_CAP, fg_color=CTRL_BG, hover_color=CTRL_HOVER,
+                              command=lambda: find_var.set(""))
+    clear_btn.pack(side="right", padx=(8, 0))
+    find_entry.pack(side="left", fill="x", expand=True)
+    search_help = ctk.CTkLabel(list_card, text="", font=FONT_FOOT, text_color=TEXT_3,
+                               anchor="w", height=24)
+    search_help.pack(fill="x", padx=16)
+    find_var.trace_add("write", _filter_rows)
+    root.bind("<Control-f>", _focus_search)
+    find_entry.bind("<Escape>", lambda _: find_var.set(""))
+    find_entry.bind("<Return>", _restore_match)
+    find_entry.bind("<FocusIn>", lambda _: find_entry.configure(border_color=ACCENT_TXT))
+    find_entry.bind("<FocusOut>", lambda _: find_entry.configure(border_color=GHOST_EDGE))
     list_frame = ctk.CTkScrollableFrame(list_card, fg_color="transparent")
     list_frame.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
     # ---- 底部
     footer = ctk.CTkFrame(root, fg_color="transparent")
-    footer.pack(fill="x", padx=20, pady=(0, 14))
+    footer.pack(side="bottom", fill="x", padx=20, pady=(0, 14), before=list_card)
     footer_lbl = ctk.CTkLabel(footer, text=_("footer"), font=FONT_FOOT,
                               text_color=TEXT_3)
     footer_lbl.pack(side="left")
@@ -1139,6 +1274,8 @@ def _build_gui() -> None:
                              command=quit_app)
     quit_btn.pack(side="right")
 
+    for control in (capture_btn, clear_btn, quit_btn):
+        _tab_button(control)
     root.after(50, _poll_ui)
     _refresh_windows_list()
 

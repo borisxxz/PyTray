@@ -9,7 +9,13 @@
 热键把任意窗口收进系统托盘的小工具，RBTray 的 Python 精简复刻。带现代深色设置界面，
 支持中文 / English 切换、热键自定义、已收起窗口管理。
 
-![screenshot](docs/screenshot.png)
+可按原始标题或临时名称查找。
+
+<details><summary>上一版界面</summary>
+
+![PyTray](docs/screenshot.png)
+
+</details>
 
 ## 致敬
 
@@ -18,6 +24,8 @@
 维护的"窗口收托盘"鼻祖（[SourceForge 原项目](https://sourceforge.net/projects/rbtray/)）。
 PyTray 的核心行为（热键收窗口、托盘图标恢复、退出时恢复全部窗口、使用窗口自身图标等）
 均以 RBTray 为蓝本，用 Python 独立重写，未使用其任何代码。向原作者致敬。
+
+比对 RBTray `c458a72`，PyTray 沿用热键方式，可将组合键设为 `Ctrl+Alt+Down`。支持从任一 PyTray 托盘图标退出并恢复所有窗口。未加载 RBHook.dll，未提供右键最小化、Shift 右键标题栏和 `--exit` 命令。
 
 ## 功能
 
@@ -65,10 +73,12 @@ venv\Scripts\pythonw.exe pytray.py
 | 恢复窗口 | 单击托盘图标 / 主界面列表"恢复" |
 | 关闭窗口 | 右键托盘图标 → 关闭窗口 / 主界面列表"关闭" |
 | 修改热键 | 主界面"修改热键"→ 按下新组合（Esc 取消） |
-| 重命名 / 色标 | 列表行 ✎ 按钮，或托盘右键 → 重命名 / 标记（粘性：恢复后再收起仍保留；关闭窗口或「清除标记」才消失） |
+| 查找 | 主界面 `Ctrl+F`，输入原始标题或临时名称的一部分。搜索框内 `Esc` 清空，仅匹配一个窗口时 `Enter` 恢复。筛选只影响列表，退出仍会恢复所有窗口。 |
+| 键盘操作 | `Tab` / `Shift+Tab` 在搜索和操作按钮之间移动，`Enter` 或空格执行按钮操作 |
+| 重命名 / 色标 | 列表行 标记 按钮，或托盘右键 → 重命名 / 标记（粘性：恢复后再收起仍保留；关闭窗口或「清除标记」才消失） |
 | 切换语言 | 主界面右上角 中文 / English |
 | 唤回主界面 | 单击托盘 PyTray 图标 |
-| 退出 | 托盘右键 → 退出 PyTray（恢复全部窗口） |
+| 退出 | 任一 PyTray 托盘图标右键 → 退出 PyTray（恢复全部窗口） |
 
 热键写法：`修饰键+修饰键+主键`，如 `alt+shift+f9`、`ctrl+alt+down`、`ctrl+alt+t`。
 
@@ -88,7 +98,7 @@ build.bat
 
 ## CI 自动构建与发版指南
 
-仓库同时托管在 GitHub 与 [CNB](https://cnb.cool)（`origin` 双推送），
+仓库同时托管在 GitHub 与 [CNB](https://cnb.cool)（推送前先核对各自的远端地址），
 **不依赖任何自托管 Runner**。换人维护请按本节操作。
 
 ### 架构（为什么要这样）
@@ -99,6 +109,8 @@ PyInstaller 只能在 Windows 上出 `.exe`，CNB 官方构建节点是 Linux，
 |---|---|---|
 | GitHub | `.github/workflows/build.yml` | 在 `windows-latest` 上跑单测并**真正打包** `PyTray.exe` |
 | CNB | `.cnb.yml` | 打 `v*` 标签时，从 GitHub Release **取下 exe**，再发到 CNB Release |
+
+先用 `git remote get-url --push --all origin` 在本机核对目标。如果只有一个地址，下面的命令只会更新这一站，另一站需要用对应的远端名再推送一次。
 
 ### 日常：只改代码
 
@@ -121,7 +133,7 @@ git push origin main
 
 ```
 git tag v1.2.2
-git push origin main --tags
+git push origin main v1.2.2
 ```
 
 （或分开：`git push origin main` 再 `git push origin v1.2.2`）

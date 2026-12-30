@@ -187,5 +187,67 @@ class TestCapture(unittest.TestCase):
         self.keys.remove_hotkey.assert_called_with(self.keys.add_hotkey.return_value)
 
 
+class TestWindowFilter(unittest.TestCase):
+    def setUp(self):
+        state = patch.multiple(pytray, _rows={
+            1: (Mock(), "Weekly Report", "周报"), 2: (Mock(), "Weekly plan", "Straße"),
+        }, capture_btn=Mock(), find_var=Mock(), badge_lbl=Mock(), search_help=Mock(),
+            clear_btn=Mock(), empty_label=Mock(), create=True)
+        state.start()
+        self.addCleanup(state.stop)
+        pytray.capture_btn.cget.return_value = "normal"
+
+    def test_search_title_alias_and_unicode(self):
+        self.assertEqual(pytray._matches("  WEEKLY "), [1, 2])
+        self.assertEqual(pytray._matches("周报"), [1])
+        self.assertEqual(pytray._matches("strasse"), [2])
+        self.assertEqual(pytray._matches(""), [1, 2])
+
+    def test_counts_and_empty_state(self):
+        pytray.find_var.get.return_value = "missing"
+        pytray._filter_rows("name", "", "write")
+        pytray.badge_lbl.configure.assert_called_with(text="0 / 2")
+        pytray.empty_label.pack.assert_called_once()
+        pytray.find_var.get.return_value = ""
+        pytray._filter_rows()
+        pytray.badge_lbl.configure.assert_called_with(text="2")
+        pytray.clear_btn.configure.assert_called_with(state="disabled")
+
+    @patch.object(pytray, "restore_window")
+    def test_restore_only_for_single_explicit_match_outside_capture(self, restore):
+        for query in (" ", "weekly", "missing"):
+            pytray.find_var.get.return_value = query
+            pytray._restore_match(None)
+        pytray.find_var.get.return_value = "report"
+        pytray.capture_btn.cget.return_value = "disabled"
+        pytray._restore_match(None)
+        restore.assert_not_called()
+        pytray.capture_btn.cget.return_value = "normal"
+        pytray._restore_match(None)
+        restore.assert_called_once_with(1)
+        pytray.find_var.set.assert_called_once_with("")
+
+    def test_stale_action_does_not_touch_window(self):
+        with patch.multiple(pytray, user32=Mock(), _window_icons={}), patch.object(pytray.threading, "Thread") as thread:
+            pytray.restore_window(42)
+            pytray.close_hidden_window(42)
+            thread.assert_not_called()
+            self.assertEqual(pytray.user32.mock_calls, [])
+
+    def test_close_checks_identity_after_dispatch(self):
+        with patch.multiple(pytray, user32=Mock(), _window_icons={42: Mock()}), patch.object(pytray.threading, "Thread") as thread:
+            pytray.close_hidden_window(42)
+            pytray._window_icons[42] = Mock()
+            thread.call_args.kwargs["target"]()
+            pytray.user32.PostMessageW.assert_not_called()
+
+    def test_title_fit_has_logarithmic_measurements(self):
+        font = Mock()
+        font.measure.side_effect = len
+        self.assertEqual(pytray._ellipsize("a" * 500, font, 15), "a" * 14 + "…")
+        self.assertLessEqual(font.measure.call_count, 11)
+        self.assertEqual(pytray._ellipsize("abc", font, 3), "abc")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

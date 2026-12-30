@@ -10,7 +10,13 @@ A small utility that minimizes any window to the system tray with a hotkey —
 a lightweight Python reimagining of RBTray. Ships with a modern dark UI,
 Chinese/English switching, custom hotkeys, and a live tray-window manager.
 
-![screenshot](docs/screenshot.png)
+Search by original title or temporary name.
+
+<details><summary>Previous interface</summary>
+
+![PyTray](docs/screenshot.png)
+
+</details>
 
 ## Tribute
 
@@ -22,6 +28,8 @@ PyTray's core behaviors (hotkey minimize-to-tray, tray-icon restore, restoring
 all windows on exit, using each window's own icon) follow RBTray as the
 blueprint. It is an independent rewrite in Python and contains none of its
 code. Full credit and thanks to the original authors.
+
+Compared with RBTray `c458a72`, PyTray supports hotkeys (including `Ctrl+Alt+Down`) and quitting from any PyTray icon to restore all windows. It does not load RBHook.dll or provide right-click minimize, Shift-right-click title bar or the `--exit` command.
 
 ## Features
 
@@ -72,7 +80,9 @@ venv\Scripts\pythonw.exe pytray.py
 | Restore | Click the window's tray icon / "Restore" in the list |
 | Close | Tray icon right-click → Close Window / "Close" in the list |
 | Change hotkey | "Change Hotkey" → press a new combo (Esc cancels) |
-| Rename / color tag | ✎ button in the list row, or tray right-click → Rename / Mark (sticky: survives restore + re-hide; cleared on window close or "Clear Mark") |
+| Find | Press `Ctrl+F` in the main window and type part of a title or alias. In the search field, `Esc` clears the filter and `Enter` restores a unique match. Quit restores all windows, including filtered ones. |
+| Keyboard | `Tab` / `Shift+Tab` moves between search and actions. `Enter` or Space activates a focused button. |
+| Rename / color tag | Mark button in the list row, or tray right-click → Rename / Mark (sticky: survives restore + re-hide; cleared on window close or "Clear Mark") |
 | Switch language | 中文 / English toggle, top-right of the main window |
 | Reopen main window | Click the PyTray tray icon |
 | Quit | Tray right-click → Quit PyTray (restores all windows) |
@@ -96,7 +106,9 @@ Produces `dist\PyTray.exe` (single file, windowed, icon embedded).
 
 ## CI Builds & Release Guide
 
-The repo is mirrored on GitHub and [CNB](https://cnb.cool) (`origin` pushes both)
+Check destinations locally with `git remote get-url --push --all origin`. If it reports a single destination, repeat the push with the other mirror’s remote name.
+
+The repo is mirrored on GitHub and [CNB](https://cnb.cool) (check both push destinations first)
 and uses **no self-hosted runners**. New maintainers: follow this section.
 
 ### Architecture (why)
@@ -130,7 +142,7 @@ With the code already on `main`:
 
 ```
 git tag v1.2.2
-git push origin main --tags
+git push origin main v1.2.2
 ```
 
 (or split: `git push origin main`, then `git push origin v1.2.2`)

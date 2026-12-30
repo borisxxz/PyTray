@@ -16,28 +16,46 @@ user32.UnregisterHotKey.restype = wintypes.BOOL
 # 主键名 -> 虚拟键码（覆盖常用键；keyboard 库同名）
 _VK = {
     "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
-    "pause": 0x13, "capslock": 0x14, "esc": 0x1B, "escape": 0x1B,
-    "space": 0x20, "pageup": 0x21, "pgup": 0x21,
-    "pagedown": 0x22, "pgdn": 0x22,
+    "pause": 0x13, "caps lock": 0x14, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "page up": 0x21,
+    "page down": 0x22,
     "end": 0x23, "home": 0x24,
     "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
     "insert": 0x2D, "delete": 0x2E, "del": 0x2E,
-    "printscreen": 0x2C, "scrolllock": 0x91, "numlock": 0x90,
+    "print screen": 0x2C, "scroll lock": 0x91, "num lock": 0x90,
 }
 for _i in range(1, 25):
     _VK[f"f{_i}"] = 0x70 + _i - 1
 
 _MOD_NAMES = {
-    "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
+    "ctrl": MOD_CONTROL,
     "alt": MOD_ALT,
     "shift": MOD_SHIFT,
-    "win": MOD_WIN, "windows": MOD_WIN, "super": MOD_WIN, "meta": MOD_WIN,
+    "win": MOD_WIN,
 }
+
+
+# 使用 keyboard 的键名，兼容旧配置和命令行中的简写。
+_ALIASES = {
+    "meta": "win", "super": "win", "control": "ctrl", "windows": "win",
+    "pgup": "page up", "pgdn": "page down", "pageup": "page up", "pagedown": "page down",
+    "printscreen": "print screen", "scrolllock": "scroll lock",
+    "capslock": "caps lock", "numlock": "num lock",
+}
+
+
+def normalize_hotkey(text: str) -> str:
+    if not isinstance(text, str) or not text.isascii():
+        raise ValueError("请使用英文键名、A-Z 或 0-9")
+    parts = [part.strip().lower() for part in text.split("+")]
+    if not all(parts):
+        raise ValueError("热键不能包含空键名")
+    return "+".join(_ALIASES.get(part, part) for part in parts)
 
 
 def parse_hotkey(text: str) -> tuple[int, int]:
     """'ctrl+alt+down' -> (修饰键掩码, 虚拟键码)。写法不合法时抛 ValueError(中文说明)。"""
-    parts = [p.strip().lower() for p in str(text).split("+") if p.strip()]
+    parts = normalize_hotkey(text).split("+")
     if len(parts) < 2:
         raise ValueError(f"热键至少要含一个修饰键和一个主键: {text!r}（例: alt+shift+f9）")
     mods = 0

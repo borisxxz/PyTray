@@ -37,7 +37,7 @@ import keyboard
 import pystray
 from PIL import Image, ImageDraw
 
-from hotkey_probe import parse_hotkey, probe_hotkey
+from hotkey_probe import normalize_hotkey, parse_hotkey, probe_hotkey
 
 # PyInstaller onefile 下 __file__ 指向临时解包目录，须换 exe 所在目录
 if getattr(sys, "frozen", False):
@@ -87,6 +87,7 @@ _LANGS = {
         "switched": "热键已切换为 {}",
         "invalid": "该组合不适用：{}",
         "conflict": "“{}” {}，请换一个组合",
+        "bind_error": "无法启用热键 {}，请尝试其他组合",
         "occupied": "热键 {} {}，未生效——请点\"修改热键\"换一个",
         "list_title": "已收进托盘的窗口",
         "empty_1": "暂无收起的窗口",
@@ -127,6 +128,7 @@ _LANGS = {
         "switched": "Hotkey set to {}",
         "invalid": "Not a valid combo: {}",
         "conflict": "\"{}\" {} — try another combo",
+        "bind_error": "Could not activate {}. Try another combination.",
         "occupied": "Hotkey {} {} is not active — click \"Change Hotkey\"",
         "list_title": "Windows in tray",
         "empty_1": "No windows in tray",
@@ -629,10 +631,17 @@ def _acquire_single_instance() -> bool:
 
 
 # ---------------------------------------------------------------- 热键管理
-def _register_hotkey() -> None:
+def _register_hotkey(text: str) -> bool:
     global hotkey_handler
-    if hotkey_handler is None:
-        hotkey_handler = keyboard.add_hotkey(current_hotkey, minimize_foreground)
+    if hotkey_handler is not None:
+        return text == current_hotkey
+    try:
+        hotkey_handler = keyboard.add_hotkey(text, minimize_foreground)
+    except (ValueError, OSError):
+        # 系统占用探测通过后，当前布局仍可能没有对应的扫描码。
+        _set_hint(_("bind_error", text), color=DANGER)
+        return False
+    return True
 
 
 def _unregister_hotkey() -> None:
@@ -642,16 +651,18 @@ def _unregister_hotkey() -> None:
         hotkey_handler = None
 
 
-def _set_hotkey(text: str) -> None:
+def _set_hotkey(text: str) -> bool:
     """切换并持久化热键(当前须已注销旧热键)。"""
-    global current_hotkey, hotkey_handler
-    hotkey_handler = keyboard.add_hotkey(text, minimize_foreground)
+    global current_hotkey
+    if not _register_hotkey(text):
+        return False
     current_hotkey = text
     _render_hotkey(text)
     if app_icon:
         app_icon.title = _("tray_title", text)
     _save_config()
     _refresh_windows_list()  # 空状态提示里的热键文案跟着更新
+    return True
 
 
 def _start_capture() -> None:
@@ -680,7 +691,7 @@ def _restore_hotkey() -> None:
     """录制前可能因冲突未启用旧组合，录制期间也可能被占用。"""
     free, why = probe_hotkey(*parse_hotkey(current_hotkey))
     if free:
-        _register_hotkey()
+        _register_hotkey(current_hotkey)
     else:
         _set_hint(_("occupied", current_hotkey, why), color=DANGER)
 
@@ -699,18 +710,19 @@ def _capture_done(combo: str) -> None:
         _restore_hotkey()
         return
     try:
+        combo = normalize_hotkey(combo)
         mods, vk = parse_hotkey(combo)
     except ValueError as err:
         _render_hotkey(current_hotkey)
         _set_hint(_("invalid", err), color=DANGER)
     else:
         free, why = probe_hotkey(mods, vk)
-        if free:
-            _set_hotkey(combo)
+        if free and _set_hotkey(combo):
             _set_hint(_("switched", combo), color=ACCENT_TXT, auto_clear=True)
             return
         _render_hotkey(current_hotkey)
-        _set_hint(_("conflict", combo, why), color=DANGER)
+        if not free:
+            _set_hint(_("conflict", combo, why), color=DANGER)
     _restore_hotkey()
 
 
@@ -1166,6 +1178,7 @@ def main() -> None:
     saved = config.get("hotkey")
     hotkey = arg or saved or DEFAULT_HOTKEY
     try:
+        hotkey = normalize_hotkey(hotkey)
         mods, vk = parse_hotkey(hotkey)
     except ValueError as err:
         _alert(_("bad_hotkey", hotkey, err))
@@ -1179,14 +1192,14 @@ def main() -> None:
     _SELF_HWND = int(user32.GetAncestor(root.winfo_id(), GA_ROOT) or 0)
 
     if free:
-        _register_hotkey()
+        free = _register_hotkey(current_hotkey)
     else:
         _set_hint(_("occupied", hotkey, why), color=DANGER)
 
     _build_tray()
     threading.Thread(target=_janitor, daemon=True).start()
     print(f"[PyTray] pid={os.getpid()} lang={lang} hotkey={hotkey}"
-          f"{'' if free else ' (occupied)'}", flush=True)
+          f"{'' if free else ' (inactive)'}", flush=True)
     root.mainloop()
 
 

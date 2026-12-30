@@ -171,6 +171,8 @@ venv\Scripts\python.exe tests\test_units.py
 venv\Scripts\python.exe tests\smoke_test.py
 ```
 
+You can record Page Up, Page Down, Print Screen and lock keys. Saved settings and command-line arguments still accept aliases such as `pgdn`, `super` and `meta`. If the keyboard layout cannot bind a new combination, PyTray keeps your settings and rechecks the previous binding. You can record another combination even if both fail.
+
 Unit tests cover hotkey and color parsing, capture failures, and hotkey cleanup.
 If you cancel recording or the new shortcut is unavailable, PyTray checks the
 old shortcut again and leaves it disabled if another app has registered it.

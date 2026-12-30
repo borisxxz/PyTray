@@ -54,6 +54,18 @@ class TestParseHotkey(unittest.TestCase):
         self.assertEqual(parse_hotkey("control+alt+x")[0], 0x2 | 0x1)
         self.assertEqual(parse_hotkey("win+shift+a")[0], 0x8 | 0x4)
 
+    def test_spaced_keys_match_legacy_names(self):
+        for old, key in (("pgup", "page up"), ("pgdn", "page down"),
+                         ("capslock", "caps lock"), ("scrolllock", "scroll lock"),
+                         ("numlock", "num lock"), ("printscreen", "print screen")):
+            with self.subTest(key=key):
+                self.assertEqual(parse_hotkey("ctrl+" + old), parse_hotkey("ctrl+" + key))
+
+    def test_malformed_and_non_vk_characters(self):
+        for key in ("ctrl++a", "ctrl+a+", "+ctrl+a", "ctrl+\xdf", "ctrl+\u4e2d", "ctrl+\u212a"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                parse_hotkey(key)
+
     def test_requires_modifier(self):
         with self.assertRaises(ValueError):
             parse_hotkey("f9")
@@ -99,6 +111,52 @@ class TestCapture(unittest.TestCase):
         api.SetForegroundWindow.assert_called_once_with(1)
         self.keys.remove_hotkey.assert_called_once_with(old)
         self.assertIsNone(pytray.hotkey_handler)
+
+    def test_startup_alias_and_bind_failure(self):
+        self.probe.return_value = (True, "")
+        self.keys.add_hotkey.side_effect = ValueError("unknown key")
+        root = Mock()
+        with patch.multiple(pytray, create=True, _build_gui=Mock(), _build_tray=Mock(),
+                            _load_config=lambda: {"hotkey": "Super + PgDn"},
+                            _acquire_single_instance=lambda: True, root=root, user32=Mock(),
+                            lang="zh", _SELF_HWND=0, _TEST_HWND=0), \
+                patch.object(sys, "argv", ["pytray"]), patch.object(pytray, "threading"), \
+                patch.dict(os.environ, {"PYTRAY_TEST_HWND": ""}), patch("builtins.print"):
+            pytray.user32.GetAncestor.return_value = 1
+            pytray.main()
+        self.probe.assert_called_once_with(0x8, 0x22)
+        self.keys.add_hotkey.assert_called_once_with("win+page down", pytray.minimize_foreground)
+        self.assertIsNone(pytray.hotkey_handler)
+        pytray._save_config.assert_not_called()
+        root.mainloop.assert_called_once_with()
+
+    def test_record_page_down(self):
+        self.probe.return_value = (True, "")
+        with patch.multiple(pytray, app_icon=None, _refresh_windows_list=Mock()):
+            pytray._capture_done("left ctrl+page down")
+        self.keys.add_hotkey.assert_called_once_with("ctrl+page down", pytray.minimize_foreground)
+        self.assertEqual(pytray.current_hotkey, "ctrl+page down")
+        pytray._save_config.assert_called_once_with()
+
+    def test_binding_failure_rechecks_old_combo(self):
+        self.probe.return_value = (True, "")
+        old = object()
+        self.keys.add_hotkey.side_effect = [ValueError("unknown key"), old]
+        pytray._capture_done("ctrl+t")
+        self.assertIs(pytray.hotkey_handler, old)
+        self.assertEqual(pytray.current_hotkey, "alt+shift+f9")
+        self.keys.add_hotkey.assert_called_with("alt+shift+f9", pytray.minimize_foreground)
+        pytray._save_config.assert_not_called()
+        self.assertEqual(pytray._set_hint.call_args.kwargs["color"], pytray.DANGER)
+
+    def test_failed_restore_keeps_recording_available(self):
+        self.probe.return_value = (True, "")
+        self.keys.add_hotkey.side_effect = OSError("unavailable")
+        pytray._capture_done("esc")
+        self.assertIsNone(pytray.hotkey_handler)
+        self.assertEqual(pytray.capture_btn.configure.call_args.kwargs["state"], "normal")
+        self.assertEqual(pytray._set_hint.call_args.kwargs["color"], pytray.DANGER)
+        pytray._save_config.assert_not_called()
 
     def test_occupied_old_combo_stays_disabled(self):
         for combo in ("esc", "alt+shift+f9", "f9", "ctrl+alt+t"):

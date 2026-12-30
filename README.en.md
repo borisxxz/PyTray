@@ -97,7 +97,9 @@ Run `PyTray.exe --exit` or `python pytray.py --exit` on its own. The client does
 
 Exit codes are `0` for a request sent (completion is asynchronous), `1` for no compatible listener, `2` for extra arguments and `3` for a Windows or access error. A blocked window may delay restoration. The client never terminates a process by name.
 
-If a window stays hidden, PyTray continues restoring the others and keeps running. Open the main window to retry Restore for the remaining entries, or request Quit again.
+PyTray restores windows independently. If a window stays hidden or an operation is still pending after about three seconds, PyTray keeps running. Pending work can finish later. When the application responds again, open the main window to retry Restore for remaining entries or request Quit again. Repeated clicks do not start duplicate restores for the same window.
+
+If the main tray icon fails to initialize within about three seconds, PyTray shows an error and exits without enabling the hide hotkey. If a window's own tray icon fails to initialize, PyTray tries to restore that window. An unexpected end of the UI loop triggers a best-effort asynchronous restore request for each hidden window. Recovery cannot be guaranteed after a forced process termination or system crash.
 
 Implementation references from Microsoft Learn include [kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces) and [synchronization object access rights](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights).
 

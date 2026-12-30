@@ -61,6 +61,8 @@ ICON_PATH = os.path.join(APP_DIR, "PyTray.ico")
 CONFIG_PATH = os.path.join(APP_DIR, "pytray.json")
 DEFAULT_HOTKEY = "alt+shift+f9"
 ERROR_ALREADY_EXISTS = 183
+_ICON_TIMEOUT = 3.0
+_QUIT_TIMEOUT = 3.0
 
 # ---- 设计令牌（深色 / Win11 风格；蓝灰底与青绿色操作区）
 BG          = "#101920"  # 窗口背景
@@ -113,6 +115,7 @@ _LANGS = {
         "empty_2": "在前台窗口按 {} 即可收进托盘",
         "restore": "恢复",
         "restore_failed": "仍有窗口隐藏，请在列表中重试恢复或再次退出。",
+        "tray_failed": "无法启动托盘图标，未启用隐藏窗口热键。请稍后重试。",
         "close": "关闭",
         "footer": "最小化或点 × 收进托盘 · 退出时恢复全部窗口",
         "quit": "退出",
@@ -162,6 +165,7 @@ _LANGS = {
         "empty_2": "Press {} on any window to minimize it to the tray",
         "restore": "Restore",
         "restore_failed": "Some windows are still hidden. Retry Restore or Quit.",
+        "tray_failed": "Tray startup failed. The hide hotkey is disabled. Please try again later.",
         "close": "Close",
         "footer": "Minimize / × hides to tray · Quit restores all windows",
         "quit": "Quit",
@@ -250,6 +254,8 @@ user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetWindowLongW.restype = ctypes.c_long
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
+user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindowAsync.restype = wintypes.BOOL
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -301,6 +307,8 @@ _TEST_HWND = 0                 # 测试旁路目标窗口，0 = 正常走前台�
 _lock = threading.Lock()
 _exit_handle = None
 _quitting = False
+_quit_deadline = 0.0
+_quit_attempted: set[int] = set()
 _hiding: set[int] = set()  # Workers between starting a hide and registering its icon.
 _restoring: set[int] = set()  # A pending close must not interrupt restoration.
 _ui_queue: queue.Queue = queue.Queue()
@@ -535,7 +543,7 @@ def minimize_foreground() -> None:
 def _tray_window(hwnd: int) -> None:
     """收起窗口的慢速部分，minimize_foreground 的工作线程目标。"""
     with _lock:
-        if _quitting or hwnd in _hiding or hwnd in _window_icons:
+        if _quitting or hwnd in _hiding or hwnd in _restoring or hwnd in _window_icons:
             return
         _hiding.add(hwnd)
     try:
@@ -543,6 +551,36 @@ def _tray_window(hwnd: int) -> None:
     finally:
         with _lock:
             _hiding.discard(hwnd)
+
+
+def _start_icon(icon) -> None:
+    """run_detached returns before the Win32 backend has installed its icon."""
+    done = threading.Event()
+    cancelled = threading.Event()
+    visible = False
+
+    def setup(tray):
+        nonlocal visible
+        try:
+            if not cancelled.is_set():
+                tray.visible = True
+                visible = tray.visible
+        except Exception:
+            # Report the setup failure to the caller on the initiating thread.
+            visible = False
+        finally:
+            done.set()
+            if cancelled.is_set():
+                _stop_icon(tray)
+
+    try:
+        icon.run_detached(setup=setup)
+    except Exception as exc:
+        cancelled.set()
+        raise OSError("tray startup failed") from exc
+    if not done.wait(_ICON_TIMEOUT) or not visible:
+        cancelled.set()
+        raise OSError("tray icon unavailable")
 
 
 def _hide_and_register(hwnd: int) -> None:
@@ -570,38 +608,45 @@ def _hide_and_register(hwnd: int) -> None:
         title=_display_name(hwnd),
         menu=menu,
     )
-    if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+    if _quitting or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
         return
     try:
         user32.ShowWindow(hwnd, SW_MINIMIZE)
+        with _lock:
+            if hwnd not in _hiding:
+                return  # Tk ended while SW_MINIMIZE was blocked. Leave the taskbar entry.
         user32.ShowWindow(hwnd, SW_HIDE)
+        with _lock:
+            abandoned = hwnd not in _hiding
+        if abandoned:
+            # Tk shut down during a blocking ShowWindow call. Its recovery
+            # snapshot may have seen the target before SW_HIDE completed.
+            _post_restore(hwnd)
+            return
         if not user32.IsWindow(hwnd):
             return
         if user32.IsWindowVisible(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
             return
-        icon.run_detached()
+        _start_icon(icon)
     except Exception:
         # Even if both the tray backend and rollback fail, the manager must
         # retain a row from which the user can retry restoring the window.
         with _lock:
             _window_icons[hwnd] = icon
-        if not _restore_tracked(hwnd):
-            _ui(_refresh_windows_list)
-            _ui(lambda: _set_hint(_("restore_failed"), color=DANGER))
+        _ui(_refresh_windows_list)
+        restore_window(hwnd)
         raise
     with _lock:
         _window_icons[hwnd] = icon
     _ui(_refresh_windows_list)
 
 
-def _restore_tracked(hwnd: int, *, exiting: bool = False) -> bool:
+def _restore_tracked(hwnd: int, icon, exiting: bool) -> bool:
     """Keep the restore action available until the window is visible or gone."""
     with _lock:
-        icon = _window_icons.get(hwnd)
-        if icon is None or hwnd in _restoring:
+        if _window_icons.get(hwnd) is not icon:
             return True
-        _restoring.add(hwnd)
     try:
         if user32.IsWindow(hwnd) and (not exiting or not user32.IsWindowVisible(hwnd)):
             user32.ShowWindow(hwnd, SW_RESTORE)
@@ -617,18 +662,40 @@ def _restore_tracked(hwnd: int, *, exiting: bool = False) -> bool:
             del _window_icons[hwnd]
     except OSError:
         return False
-    finally:
-        with _lock:
-            _restoring.discard(hwnd)
     _stop_icon(icon)
     return True
 
 
-def restore_window(hwnd: int) -> None:
-    """恢复窗口；临时标记保留（粘性），下次收起仍生效。"""
-    if not _restore_tracked(hwnd):
-        _set_hint(_("restore_failed"), color=DANGER)
-    _ui(_refresh_windows_list)
+def _start_restore_thread(worker) -> None:
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def restore_window(hwnd: int, *, exiting: bool = False) -> None:
+    """Reserve the handle before dispatch. Never wait for another app on Tk."""
+    with _lock:
+        icon = _window_icons.get(hwnd)
+        if icon is None or hwnd in _restoring:
+            return
+        _restoring.add(hwnd)
+
+    def worker():
+        try:
+            ok = _restore_tracked(hwnd, icon, exiting)
+        finally:
+            with _lock:
+                _restoring.discard(hwnd)
+        if not _quitting:
+            _ui(_refresh_windows_list)
+            if not ok:
+                _ui(lambda: _set_hint(_("restore_failed"), color=DANGER))
+
+    try:
+        _start_restore_thread(worker)
+    except RuntimeError:
+        with _lock:
+            _restoring.discard(hwnd)
+        _ui(_refresh_windows_list)
+        _ui(lambda: _set_hint(_("restore_failed"), color=DANGER))
 
 
 def close_hidden_window(hwnd: int) -> None:
@@ -711,11 +778,13 @@ def _janitor() -> None:
 
 def quit_app(icon=None, _item=None) -> None:
     """退出并恢复所有被收起的窗口（RBTray 同款行为）。"""
-    global _quitting
+    global _quitting, _quit_deadline
     with _lock:
         if _quitting:
             return
         _quitting = True
+        _quit_attempted.clear()
+        _quit_deadline = time.monotonic() + _QUIT_TIMEOUT
     _finish_quit()
 
 
@@ -729,19 +798,22 @@ def _stop_icon(icon) -> None:
 
 def _finish_quit() -> None:
     global _quitting
-    # Keep Tk responsive while a worker finishes hiding a window. New hides
-    # cannot start after the flag is set. Restores are serialized on Tk.
+    # Start independent restores immediately. Pick up late registrations once,
+    # without repeatedly sending requests to an unresponsive application.
     with _lock:
-        if _hiding:
-            root.after(50, _finish_quit)
-            return
-        windows = list(_window_icons)
+        windows = [h for h in _window_icons if h not in _quit_attempted and h not in _hiding]
+        _quit_attempted.update(windows)
     for hwnd in windows:
-        _restore_tracked(hwnd, exiting=True)
+        restore_window(hwnd, exiting=True)
     with _lock:
-        pending = bool(_window_icons)
-        if pending:
+        busy = _hiding or _restoring or _window_icons.keys() - _quit_attempted
+        waiting = bool(busy) and time.monotonic() < _quit_deadline
+        pending = bool(_window_icons or _hiding)
+        if pending and not waiting:
             _quitting = False
+    if waiting:
+        root.after(50, _finish_quit)
+        return
     if pending:
         _ui(_refresh_windows_list)
         _set_hint(_("restore_failed"), color=DANGER)
@@ -1178,13 +1250,13 @@ def _refresh_windows_list() -> None:
     """重建"已收进托盘的窗口"列表（仅在主线程调用）。"""
     global empty_label
     with _lock:
-        hwnds = sorted(_window_icons)
+        entries = sorted(_window_icons.items())
     _rows.clear()
     for w in list_frame.winfo_children():
         w.destroy()
     _img_keep.clear()
     empty_label = ctk.CTkLabel(list_frame, text=_("no_match"), font=FONT_BODY, text_color=TEXT_2)
-    if not hwnds:
+    if not entries:
         _filter_rows()
         wrap = ctk.CTkFrame(list_frame, fg_color="transparent")
         wrap.pack(expand=True, fill="both")
@@ -1193,13 +1265,17 @@ def _refresh_windows_list() -> None:
         ctk.CTkLabel(wrap, text=_("empty_2", current_hotkey), font=FONT_CAP,
                      text_color=TEXT_3, wraplength=344).pack(pady=(0, 40))
         return
-    for hwnd in hwnds:
+    for hwnd, tray in entries:
         mark = _get_mark(hwnd)
         title = _window_title(hwnd)
         alias = mark.get("name") or ""
         row = ctk.CTkFrame(list_frame, fg_color="transparent", corner_radius=6)
         _rows[hwnd] = (row, title, alias)
-        pil = _window_icon_image(hwnd)
+        # The hide worker already acquired the image. Avoid synchronous
+        # WM_GETICON requests from Tk while an application is unresponsive.
+        pil = getattr(tray, "icon", None)
+        if not isinstance(pil, Image.Image):
+            pil = _make_icon_image()
         img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(24, 24))
         _img_keep.append(img)
         icon_lbl = ctk.CTkLabel(row, image=img, text="", width=24)
@@ -1408,7 +1484,31 @@ def _build_tray() -> None:
             pystray.MenuItem(_("tray_quit"), lambda *_: _ui(quit_app)),
         ),
     )
-    app_icon.run_detached()
+    _start_icon(app_icon)
+
+
+def _post_restore(hwnd: int) -> None:
+    try:
+        if user32.IsWindow(hwnd) and not user32.IsWindowVisible(hwnd):
+            user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    except OSError:
+        pass  # Best effort only. Other targets may still be recoverable.
+
+
+def _recover_after_mainloop() -> None:
+    """The normal quit path never returns. Tk is unavailable on this path."""
+    global _quitting
+    with _lock:
+        _quitting = True
+        windows = _window_icons.keys() | _hiding
+        _hiding.clear()
+    for hwnd in windows:
+        _post_restore(hwnd)
+    try:
+        _unregister_hotkey()
+    finally:
+        if app_icon:
+            _stop_icon(app_icon)
 
 
 # ---------------------------------------------------------------- 主程序
@@ -1451,17 +1551,25 @@ def main() -> None:
     root.update_idletasks()
     _SELF_HWND = int(user32.GetAncestor(root.winfo_id(), GA_ROOT) or 0)
 
-    # A synchronous tray startup failure must not leave a live hide hotkey.
-    _build_tray()
-    if free:
-        free = _register_hotkey(current_hotkey)
-    else:
-        _set_hint(_("occupied", hotkey, why), color=DANGER)
-
-    threading.Thread(target=_janitor, daemon=True).start()
-    print(f"[PyTray] pid={os.getpid()} lang={lang} hotkey={hotkey}"
-          f"{'' if free else ' (inactive)'}", flush=True)
-    root.mainloop()
+    try:
+        _build_tray()
+    except OSError:
+        # A failed backend can leave a non-daemon setup thread waiting forever.
+        # No hotkey has been registered and no target window has been hidden.
+        _alert(_("tray_failed"))
+        os._exit(3)
+        return
+    try:
+        if free:
+            free = _register_hotkey(current_hotkey)
+        else:
+            _set_hint(_("occupied", hotkey, why), color=DANGER)
+        threading.Thread(target=_janitor, daemon=True).start()
+        print(f"[PyTray] pid={os.getpid()} lang={lang} hotkey={hotkey}"
+              f"{'' if free else ' (inactive)'}", flush=True)
+        root.mainloop()
+    finally:
+        _recover_after_mainloop()
 
 
 if __name__ == "__main__":

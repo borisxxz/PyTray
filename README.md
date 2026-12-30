@@ -90,7 +90,9 @@ venv\Scripts\pythonw.exe pytray.py
 
 返回码 `0` 表示请求已发送，恢复和退出会异步完成。`1` 表示没有兼容实例，`2` 表示带有多余参数，`3` 表示系统或权限错误。窗口无响应时恢复可能延迟。命令不会按进程名强制终止程序。
 
-如果仍有窗口未能恢复，PyTray 会继续恢复其余窗口并保持运行。打开主界面可查看剩余窗口，点击“恢复”重试，也可以再次请求退出。
+PyTray 会并行恢复各个窗口。退出时若仍有窗口未能恢复，或等待约 3 秒后仍有操作未完成，PyTray 会保持运行。已发出的操作可能稍后完成。等目标应用恢复响应后，打开主界面查看剩余窗口，点击“恢复”重试，也可以再次请求退出。同一窗口正在恢复时，重复点击不会启动第二次恢复。
+
+主托盘图标在约 3 秒内未能完成初始化时，程序会提示并退出，不启用隐藏热键。单个窗口的托盘图标初始化失败时，程序会尝试恢复该窗口。若主界面循环异常结束，程序会尝试向仍隐藏的窗口发送异步恢复请求。强制结束进程或系统崩溃时无法保证恢复。
 
 实现参考 Microsoft Learn 的[内核对象命名空间](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)和[同步对象访问权限](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights)。
 

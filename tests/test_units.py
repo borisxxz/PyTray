@@ -112,6 +112,7 @@ class TestCapture(unittest.TestCase):
         state.start()
         self.addCleanup(state.stop)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_quit_releases_binding_and_restores_only_hidden_windows(self):
         pytray.hotkey_handler = old = object()
         icons = [Mock(), Mock(), Mock()]
@@ -138,7 +139,7 @@ class TestCapture(unittest.TestCase):
         with patch.multiple(pytray, create=True, _build_gui=Mock(), _build_tray=Mock(),
                             _load_config=lambda: {"hotkey": "Super + PgDn"},
                             _acquire_single_instance=lambda: True, root=root, user32=Mock(),
-                            lang="zh", _SELF_HWND=0, _TEST_HWND=0), \
+                            lang="zh", _SELF_HWND=0, _TEST_HWND=0, _quitting=False), \
                 patch.object(sys, "argv", ["pytray"]), patch.object(pytray, "threading"), \
                 patch.dict(os.environ, {"PYTRAY_TEST_HWND": ""}), patch("builtins.print"):
             pytray.user32.GetAncestor.return_value = 1
@@ -156,10 +157,10 @@ class TestCapture(unittest.TestCase):
                             _load_config=lambda: {}, _acquire_single_instance=lambda: True,
                             user32=Mock(), lang="zh", _SELF_HWND=0, _TEST_HWND=0), \
                 patch.object(sys, "argv", ["pytray"]), patch.object(pytray, "threading"), \
-                patch.dict(os.environ, {"PYTRAY_TEST_HWND": ""}):
+                patch.dict(os.environ, {"PYTRAY_TEST_HWND": ""}), patch.object(os, "_exit") as stop:
             pytray.user32.GetAncestor.return_value = 1
-            with self.assertRaises(OSError):
-                pytray.main()
+            pytray.main()
+            stop.assert_called_once_with(3)
         self.keys.add_hotkey.assert_not_called()
 
     def test_record_page_down(self):
@@ -266,6 +267,22 @@ class TestWindowFilter(unittest.TestCase):
             thread.assert_not_called()
             self.assertEqual(pytray.user32.mock_calls, [])
 
+    def test_list_reuses_tray_image_without_querying_unresponsive_target(self):
+        cached = Mock(spec=pytray.Image.Image)
+        icon = Mock(icon=cached)
+        tk = Mock()
+        tk.CTkFrame.return_value.winfo_children.return_value = []
+        frame = Mock()
+        frame.winfo_children.return_value = []
+        with patch.multiple(pytray, create=True, _window_icons={42: icon}, _restoring={42},
+                            _window_title=Mock(return_value="Paused"), _window_icon_image=Mock(),
+                            _window_marks={}, _img_keep=[], ctk=tk, list_frame=frame,
+                            FONT_BODY=Mock(), FONT_CAP=Mock(), _filter_rows=Mock(),
+                            _tab_button=Mock(), Misc=Mock()):
+            pytray._refresh_windows_list()
+            pytray._window_icon_image.assert_not_called()
+            tk.CTkImage.assert_called_once_with(light_image=cached, dark_image=cached, size=(24, 24))
+
     def test_close_checks_identity_after_dispatch(self):
         with patch.multiple(pytray, user32=Mock(), _window_icons={42: Mock()}), patch.object(pytray.threading, "Thread") as thread:
             pytray.close_hidden_window(42)
@@ -306,6 +323,212 @@ class TestWindowRecovery(unittest.TestCase):
             pytray.minimize_foreground()
         self.api.GetForegroundWindow.assert_not_called()
 
+    def test_hung_restore_does_not_block_exit_or_other_windows(self):
+        import threading
+        entered, resume, other = threading.Event(), threading.Event(), threading.Event()
+        caller = threading.current_thread()
+        show = self.api.ShowWindow.side_effect
+
+        def blocked(hwnd, command):
+            if hwnd == 1 and command == pytray.SW_RESTORE:
+                if threading.current_thread() is caller:
+                    self.fail("restore called a blocking window on Tk")
+                entered.set()
+                resume.wait(10)
+            return show(hwnd, command)
+
+        self.api.ShowWindow.side_effect = blocked
+        self.second.stop.side_effect = other.set
+        workers = []
+        original = threading.Thread
+
+        def track(**kwargs):
+            workers.append(original(**kwargs))
+            return workers[-1]
+
+        with patch.object(pytray.threading, "Thread", side_effect=track), \
+                patch.object(pytray.time, "monotonic", return_value=0) as now:
+            try:
+                pytray.quit_app()
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(other.wait(5))
+                self.assertTrue(self.api.IsWindowVisible(2))
+                now.return_value = 60
+                pytray.root.after.call_args.args[1]()
+                self.assertFalse(pytray._quitting)
+                self.assertIn(1, self.icons)
+                pytray.os._exit.assert_not_called()
+                pytray.restore_window(1)
+                self.assertEqual(len(workers), 2)
+            finally:
+                resume.set()
+                for worker in workers:
+                    worker.join(5)
+        self.assertEqual(self.icons, {})
+        self.first.stop.assert_called_once_with()
+
+    def test_stuck_hide_does_not_suspend_quit_forever(self):
+        self.icons.clear()
+        pytray._hiding.add(5)
+        with patch.object(pytray.time, "monotonic", return_value=0) as now:
+            pytray.quit_app()
+            now.return_value = 60
+            pytray.root.after.call_args.args[1]()
+        self.assertFalse(pytray._quitting)
+        pytray.os._exit.assert_not_called()
+        pytray._set_hint.assert_called_once()
+
+    def test_restore_completed_just_before_deadline_check_is_not_reissued(self):
+        self.icons.pop(2)
+        jobs = []
+        with patch.object(pytray, "_start_restore_thread", side_effect=jobs.append), \
+                patch.object(pytray.time, "monotonic", return_value=0) as now:
+            pytray.quit_app()
+            tick = pytray.root.after.call_args.args[1]
+            now.return_value = pytray._QUIT_TIMEOUT - .001
+            tick()
+            self.assertEqual(len(jobs), 1)
+            pytray.os._exit.assert_not_called()
+            jobs.pop()()
+            now.return_value += .002
+            tick()
+        self.assertFalse(jobs)
+        self.first.stop.assert_called_once_with()
+        self.api.SetForegroundWindow.assert_called_once_with(1)
+        pytray.os._exit.assert_called_once_with(0)
+
+    def test_restore_fails_after_timeout_then_retry_succeeds(self):
+        self.icons.pop(2)
+        jobs = []
+        with patch.object(pytray, "_start_restore_thread", side_effect=jobs.append), \
+                patch.object(pytray.time, "monotonic", return_value=0) as now:
+            pytray.quit_app()
+            now.return_value = pytray._QUIT_TIMEOUT
+            pytray.root.after.call_args.args[1]()
+            self.assertFalse(pytray._quitting)
+            pytray.os._exit.assert_not_called()
+            pytray.restore_window(1)
+            self.assertEqual(len(jobs), 1)
+            with patch.object(self.api, "ShowWindow", return_value=False):
+                jobs.pop()()
+            self.assertFalse(pytray._restoring)
+            self.assertIs(self.icons[1], self.first)
+            self.first.stop.assert_not_called()
+            pytray.quit_app()
+            self.assertEqual(len(jobs), 1)
+            jobs.pop()()
+            pytray.root.after.call_args.args[1]()
+        self.assertFalse(self.icons)
+        self.first.stop.assert_called_once_with()
+        self.assertTrue(self.api.IsWindowVisible(1))
+        pytray.os._exit.assert_called_once_with(0)
+
+    def test_manual_restore_reserves_target_and_rechecks_after_dispatch(self):
+        with patch.object(pytray, "_start_restore_thread") as start:
+            pytray.restore_window(1)
+            pytray.restore_window(1)
+            start.assert_called_once()
+            self.api.ShowWindow.assert_not_called()
+            self.icons[1] = replacement = Mock()
+            start.call_args.args[0]()
+        self.api.ShowWindow.assert_not_called()
+        self.assertFalse(pytray._restoring)
+        self.assertIs(self.icons[1], replacement)
+
+    def test_restore_dispatch_failure_keeps_action_retryable(self):
+        with patch.object(pytray, "_start_restore_thread", side_effect=RuntimeError("no thread")):
+            pytray.restore_window(1)
+        self.assertFalse(pytray._restoring)
+        self.assertIs(self.icons[1], self.first)
+        self.first.stop.assert_not_called()
+
+    def test_main_tray_requires_backend_confirmation_before_hotkey(self):
+        self.api.GetAncestor.return_value = 7
+        pytray.os.environ.get.return_value = ""
+        with patch.multiple(pytray, _load_config=lambda: {}, _acquire_single_instance=lambda: True,
+                            probe_hotkey=lambda *_: (True, ""), _build_gui=Mock(), _make_icon_image=Mock(),
+                            _register_hotkey=Mock(), _SELF_HWND=0, _TEST_HWND=0, lang="zh",
+                            current_hotkey=pytray.DEFAULT_HOTKEY, _ICON_TIMEOUT=0), \
+                patch.object(sys, "argv", ["pytray"]):
+            pytray.main()
+            pytray._register_hotkey.assert_not_called()
+        pytray.root.mainloop.assert_not_called()
+        pytray.os._exit.assert_called_once_with(3)
+
+    def test_visibility_setter_failure_is_reported_to_launcher(self):
+        from unittest.mock import PropertyMock
+        icon = Mock()
+        type(icon).visible = PropertyMock(side_effect=OSError("shell unavailable"))
+        icon.run_detached.side_effect = lambda setup: setup(icon)
+        with self.assertRaises(OSError):
+            pytray._start_icon(icon)
+
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
+    def test_backend_never_runs_setup_and_late_icon_is_stopped(self):
+        self.api.ShowWindow(3, pytray.SW_SHOW)
+        icon = pytray.pystray.Icon.return_value
+        with patch.object(pytray, "_ICON_TIMEOUT", 0, create=True):
+            with self.assertRaises(OSError):
+                pytray._tray_window(3)
+        self.assertTrue(self.api.IsWindowVisible(3))
+        self.assertNotIn(3, self.icons)
+        icon.stop.reset_mock()
+        icon.run_detached.call_args.kwargs["setup"](icon)
+        icon.stop.assert_called_once_with()
+
+    def test_mainloop_failure_posts_recovery_for_each_hidden_window(self):
+        self.icons[4] = Mock()
+        self.api.ShowWindow(4, pytray.SW_SHOW)
+        self.api.GetAncestor.return_value = 7
+        self.api.ShowWindowAsync.side_effect = [OSError("denied"), True]
+        pytray.root.mainloop.side_effect = RuntimeError("Tk stopped")
+        pytray.os.environ.get.return_value = ""
+        with patch.multiple(pytray, _load_config=lambda: {}, _acquire_single_instance=lambda: True,
+                            probe_hotkey=lambda *_: (True, ""), _build_gui=Mock(), _build_tray=Mock(),
+                            _register_hotkey=Mock(), _SELF_HWND=0, _TEST_HWND=0, lang="zh",
+                            current_hotkey=pytray.DEFAULT_HOTKEY), \
+                patch.object(sys, "argv", ["pytray"]), patch.object(pytray, "threading"), \
+                patch("builtins.print"):
+            with self.assertRaises(RuntimeError):
+                pytray.main()
+        self.assertCountEqual([c.args for c in self.api.ShowWindowAsync.call_args_list],
+                              [(1, pytray.SW_RESTORE), (2, pytray.SW_RESTORE)])
+        self.api.ShowWindow.assert_called_once_with(4, pytray.SW_SHOW)
+        pytray._unregister_hotkey.assert_called_once_with()
+        pytray.app_icon.stop.assert_called_once_with()
+
+    def test_mainloop_ends_during_minimize_never_dispatches_hide(self):
+        self.icons.clear()
+        self.api.IsWindowVisible.side_effect = None
+        self.api.IsWindowVisible.return_value = True
+
+        def lose_mainloop(hwnd, command):
+            if command == pytray.SW_MINIMIZE:
+                pytray._recover_after_mainloop()
+
+        self.api.ShowWindow.side_effect = lose_mainloop
+        pytray._tray_window(3)
+        self.api.ShowWindow.assert_called_once_with(3, pytray.SW_MINIMIZE)
+        pytray.pystray.Icon.return_value.run_detached.assert_not_called()
+        self.assertFalse(pytray._hiding)
+
+    def test_mainloop_ends_while_target_is_still_processing_hide(self):
+        self.icons.clear()
+        self.api.ShowWindow(3, pytray.SW_SHOW)
+        show = self.api.ShowWindow.side_effect
+
+        def lose_mainloop(hwnd, command):
+            if command == pytray.SW_HIDE:
+                pytray._recover_after_mainloop()
+                self.api.ShowWindowAsync.assert_not_called()
+            return show(hwnd, command)
+
+        self.api.ShowWindow.side_effect = lose_mainloop
+        pytray._tray_window(3)
+        self.api.ShowWindowAsync.assert_called_once_with(3, pytray.SW_RESTORE)
+        pytray.pystray.Icon.return_value.run_detached.assert_not_called()
+        self.assertFalse(pytray._hiding)
+
     def test_invalid_test_target_stops_before_startup(self):
         for target in ("0", "-1", "invalid"):
             with self.subTest(target=target), patch.multiple(
@@ -326,19 +549,23 @@ class TestWindowRecovery(unittest.TestCase):
         self.assertNotIn(3, self.icons)
         self.api.ShowWindow.assert_called_with(3, pytray.SW_RESTORE)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_successful_hide_registers_one_icon_and_restore_removes_it(self):
         self.api.ShowWindow(3, pytray.SW_SHOW)
+        icon = pytray.pystray.Icon.return_value
+        icon.run_detached.side_effect = lambda setup: setup(icon)
         pytray._tray_window(3)
         pytray._tray_window(3)
         self.assertFalse(self.api.IsWindowVisible(3))
-        icon = pytray.pystray.Icon.return_value
-        icon.run_detached.assert_called_once_with()
+        icon.run_detached.assert_called_once()
+        self.assertIs(icon.visible, True)
         self.assertIs(self.icons[3], icon)
         pytray.restore_window(3)
         self.assertTrue(self.api.IsWindowVisible(3))
         self.assertNotIn(3, self.icons)
         icon.stop.assert_called_once_with()
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_failed_icon_start_and_rollback_leave_a_retry_in_the_list(self):
         self.api.ShowWindow(3, pytray.SW_SHOW)
         icon = pytray.pystray.Icon.return_value
@@ -360,6 +587,7 @@ class TestWindowRecovery(unittest.TestCase):
         self.assertTrue(self.api.IsWindowVisible(3))
         self.assertNotIn(3, self.icons)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_failed_icon_start_rolls_back_visibility(self):
         self.api.ShowWindow(3, pytray.SW_SHOW)
         icon = pytray.pystray.Icon.return_value
@@ -371,6 +599,7 @@ class TestWindowRecovery(unittest.TestCase):
         self.assertFalse(pytray._hiding)
         icon.stop.assert_called_once_with()
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_pending_close_does_not_interrupt_restore(self):
         with patch.object(pytray.threading, "Thread") as thread:
             pytray.close_hidden_window(1)
@@ -388,6 +617,7 @@ class TestWindowRecovery(unittest.TestCase):
         self.api.PostMessageW.assert_not_called()
         self.assertFalse(pytray._restoring)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_failed_restore_keeps_icon_until_retry(self):
         with patch.object(self.api, "ShowWindow", return_value=False):
             pytray.restore_window(1)
@@ -399,6 +629,7 @@ class TestWindowRecovery(unittest.TestCase):
         self.first.stop.assert_called_once_with()
         self.api.SetForegroundWindow.assert_called_once_with(1)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_failed_exit_restores_others_and_polls_for_retry(self):
         show = self.api.ShowWindow.side_effect
 
@@ -425,6 +656,7 @@ class TestWindowRecovery(unittest.TestCase):
         self.second.stop.assert_called_once_with()
         pytray.os._exit.assert_called_once_with(0)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_deferred_exit_failure_resumes_pending_callbacks(self):
         pytray._hiding.add(1)
         callback = Mock()
@@ -551,6 +783,7 @@ class TestExitRequest(unittest.TestCase):
                 pytray._poll_ui()
             pytray.root.after.assert_called_once_with(50, pytray._poll_ui)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_simultaneous_hide_and_quit(self):
         import threading
         ready = threading.Event()
@@ -577,6 +810,7 @@ class TestExitRequest(unittest.TestCase):
             pytray.user32.SetForegroundWindow.assert_called_once_with(17)
             fake_os._exit.assert_called_once_with(0)
 
+    @patch.object(pytray, "_start_restore_thread", lambda worker: worker())
     def test_quit_waits_for_inflight_hide_and_restores_once(self):
         api = window_api()
         icon = Mock()

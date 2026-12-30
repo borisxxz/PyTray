@@ -29,7 +29,7 @@ all windows on exit, using each window's own icon) follow RBTray as the
 blueprint. It is an independent rewrite in Python and contains none of its
 code. Full credit and thanks to the original authors.
 
-Compared with RBTray `c458a72`, PyTray supports hotkeys (including `Ctrl+Alt+Down`) and quitting from any PyTray icon to restore all windows. It does not load RBHook.dll or provide right-click minimize, Shift-right-click title bar or the `--exit` command.
+PyTray follows [RBTray c458a72](https://github.com/benbuck/rbtray/blob/c458a72b30c2b2d9b2733a64d991c3b698faa3f6/README.md#exiting) for `--exit` and quitting from any PyTray icon. You can set the hotkey to `Ctrl+Alt+Down`. The two mouse shortcuts that depend on RBHook.dll remain unavailable.
 
 ## Features
 
@@ -90,6 +90,14 @@ venv\Scripts\pythonw.exe pytray.py
 Hotkey syntax: `modifier+modifier+key`, e.g. `alt+shift+f9`, `ctrl+alt+down`.
 
 One-shot override (not saved): `PyTray.exe ctrl+alt+t`
+
+### Request a safe exit
+
+Run `PyTray.exe --exit` or `python pytray.py --exit` on its own. The client does not open a window, register a hotkey or read your settings. The running instance restores all hidden windows before quitting. Use the same Windows account, session and privilege level. The single instance is shared across installation folders within the session. For older versions use the tray menu.
+
+Exit codes are `0` for a request sent (completion is asynchronous), `1` for no compatible listener, `2` for extra arguments and `3` for a Windows or access error. A blocked window may delay restoration. The client never terminates a process by name.
+
+Implementation references from Microsoft Learn include [kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces) and [synchronization object access rights](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights).
 
 > **Detection limits**: RegisterHotKey-style conflicts are detected; hotkeys
 > implemented via low-level keyboard hooks (AutoHotkey, …) cannot be enumerated

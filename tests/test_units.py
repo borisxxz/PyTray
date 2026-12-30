@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hotkey_probe import parse_hotkey  # noqa: E402
+import exit_request  # noqa: E402
 import pytray  # noqa: E402
 from pytray import _parse_color  # noqa: E402
 
@@ -100,7 +101,7 @@ class TestCapture(unittest.TestCase):
         api.IsWindow.side_effect = lambda hwnd: hwnd != 3
         api.IsWindowVisible.side_effect = lambda hwnd: hwnd == 2
         tray = Mock()
-        with patch.multiple(pytray, _window_icons=windows, user32=api, app_icon=tray), \
+        with patch.multiple(pytray, _window_icons=windows, user32=api, app_icon=tray, _quitting=False), \
                 patch.object(pytray, "os") as fake_os:
             pytray.quit_app()
             fake_os._exit.assert_called_once_with(0)
@@ -247,6 +248,161 @@ class TestWindowFilter(unittest.TestCase):
         self.assertEqual(pytray._ellipsize("a" * 500, font, 15), "a" * 14 + "…")
         self.assertLessEqual(font.measure.call_count, 11)
         self.assertEqual(pytray._ellipsize("abc", font, 3), "abc")
+
+
+ORIGINAL_NAME = exit_request._name
+
+
+class TestExitRequest(unittest.TestCase):
+    def setUp(self):
+        # Exercise real kernel events exclusively under a throwaway name.
+        import uuid
+        self.name = "Local\\PyTray.Test." + uuid.uuid4().hex
+        state = patch.object(exit_request, "_name", lambda sid: self.name)
+        state.start()
+        self.addCleanup(state.stop)
+
+    def test_isolated_client_process(self):
+        import subprocess
+        # -S makes a GUI or keyboard dependency in the client fail the test.
+        script = ("import sys, runpy, exit_request; "
+                  "name = sys.argv.pop(1); exit_request._name = lambda sid: name; "
+                  "runpy.run_path('pytray.py', run_name='__main__')")
+
+        def invoke(*args):
+            return subprocess.run([sys.executable, "-BS", "-c", script, self.name, *args],
+                                  cwd=pytray.APP_DIR, check=False, timeout=15).returncode
+
+        self.assertEqual(invoke("--exit"), 1)
+        handle = exit_request.listen()
+        try:
+            self.assertEqual(invoke("--exit", "ctrl+t"), 2)
+            self.assertEqual(invoke("ctrl+t", "--exit"), 2)
+            self.assertFalse(exit_request.requested(handle))
+            self.assertEqual(invoke("--exit"), 0)
+            self.assertTrue(exit_request.requested(handle))
+            self.assertFalse(exit_request.requested(handle))
+        finally:
+            exit_request._close(handle)
+        self.assertEqual(invoke("--exit"), 1)
+
+    def test_duplicate_event_fails_closed_and_releases_handle(self):
+        handle = exit_request.listen()
+        try:
+            with self.assertRaises(OSError):
+                exit_request.listen()
+            self.assertFalse(exit_request.requested(handle))
+        finally:
+            exit_request._close(handle)
+        self.assertEqual(exit_request.request_exit(), 1)
+
+    def test_session_local_name_separates_users(self):
+        with patch.object(exit_request, "_name", ORIGINAL_NAME):
+            name = exit_request._name("S-1-5-21-1")
+            self.assertTrue(name.startswith("Local\\"))
+            self.assertNotEqual(name, exit_request._name("S-1-5-21-2"))
+
+    def test_open_denied_does_not_signal_or_start(self):
+        def denied(*args):
+            pytray.ctypes.set_last_error(5)
+            return None
+        with patch.multiple(exit_request, _open=denied, _signal=Mock(), _create=Mock()):
+            self.assertEqual(exit_request.request_exit(), 3)
+            exit_request._signal.assert_not_called()
+            exit_request._create.assert_not_called()
+
+    def test_signal_error_closes_client_handle(self):
+        with patch.multiple(exit_request, _user_sid=lambda: "synthetic", _open=Mock(return_value=42),
+                            _signal=Mock(return_value=False), _close=Mock()):
+            self.assertEqual(exit_request.request_exit(), 3)
+            exit_request._close.assert_called_once_with(42)
+
+    def test_dispatch_before_pending_callbacks(self):
+        handle = exit_request.listen()
+        try:
+            with patch.multiple(pytray, _exit_handle=handle, quit_app=Mock(), _ui_queue=Mock()):
+                self.assertEqual(exit_request.request_exit(), 0)
+                pytray._poll_ui()
+                pytray.quit_app.assert_called_once_with()
+                pytray._ui_queue.get_nowait.assert_not_called()
+        finally:
+            exit_request._close(handle)
+
+    def test_second_launcher_or_failed_mutex_never_creates_listener(self):
+        with patch.multiple(pytray, kernel32=Mock()), patch.object(exit_request, "listen") as listen:
+            pytray.kernel32.CreateMutexW.return_value = None
+            with self.assertRaises(OSError):
+                pytray._acquire_single_instance()
+            def duplicate(*args):
+                pytray.ctypes.set_last_error(183)
+                return 1
+            pytray.kernel32.CreateMutexW.side_effect = duplicate
+            self.assertFalse(pytray._acquire_single_instance())
+            listen.assert_not_called()
+
+    def test_callback_error_does_not_disable_exit_polling(self):
+        tasks = pytray.queue.Queue()
+        tasks.put(Mock(side_effect=RuntimeError("callback failed")))
+        with patch.multiple(pytray, root=Mock(), _exit_handle=None, _ui_queue=tasks, create=True):
+            with self.assertRaises(RuntimeError):
+                pytray._poll_ui()
+            pytray.root.after.assert_called_once_with(50, pytray._poll_ui)
+
+    def test_simultaneous_hide_and_quit(self):
+        import threading
+        ready = threading.Event()
+        resume = threading.Event()
+        def fake_hide(hwnd):
+            ready.set()
+            resume.wait(5)
+            with pytray._lock:
+                pytray._window_icons[hwnd] = Mock()
+        with patch.multiple(pytray, create=True, root=Mock(), user32=Mock(), _window_icons={},
+                            _quitting=False, _hiding=set(), app_icon=None, hotkey_handler=None,
+                            _hide_and_register=fake_hide), patch.object(pytray, "os") as fake_os:
+            pytray.user32.IsWindowVisible.return_value = False
+            worker = threading.Thread(target=pytray._tray_window, args=(17,))
+            worker.start()
+            try:
+                self.assertTrue(ready.wait(5))
+                pytray.quit_app()
+                fake_os._exit.assert_not_called()
+            finally:
+                resume.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            pytray.root.after.call_args.args[1]()
+            pytray.user32.SetForegroundWindow.assert_called_once_with(17)
+            fake_os._exit.assert_called_once_with(0)
+
+    def test_quit_waits_for_inflight_hide_and_restores_once(self):
+        api = Mock()
+        api.IsWindowVisible.return_value = False
+        icon = Mock()
+        icon.stop.side_effect = OSError("tray unavailable")
+        with patch.multiple(pytray, create=True, root=Mock(), user32=api, _window_icons={},
+                            _quitting=False, _hiding={42}, app_icon=None, hotkey_handler=None,
+                            _hide_and_register=Mock()), patch.object(pytray, "os") as fake_os:
+            pytray.quit_app()
+            pytray.quit_app()
+            pytray.root.after.assert_called_once_with(50, pytray._finish_quit)
+            fake_os._exit.assert_not_called()
+            pytray._tray_window(45)
+            pytray._hide_and_register.assert_not_called()
+            pytray._window_icons[42] = icon
+            pytray._hiding.clear()
+            pytray._finish_quit()
+            api.SetForegroundWindow.assert_called_once_with(42)
+            fake_os._exit.assert_called_once_with(0)
+
+    def test_icon_failure_unhides_window(self):
+        with patch.multiple(pytray, _window_icons={}, _hiding=set(), user32=Mock(),
+                            _window_icon_image=Mock(side_effect=OSError("icon failed"))):
+            with self.assertRaises(OSError):
+                pytray._tray_window(42)
+            pytray.user32.ShowWindow.assert_called_with(42, pytray.SW_SHOW)
+            self.assertFalse(pytray._hiding)
+            self.assertFalse(pytray._window_icons)
 
 
 if __name__ == "__main__":

@@ -65,5 +65,5 @@ main:
       stages:
         - name: py_compile
           script: |
-            python -m py_compile pytray.py hotkey_probe.py check_hotkey.py tests/test_units.py ci/download_exe.py
+            python -m py_compile pytray.py exit_request.py hotkey_probe.py check_hotkey.py tests/test_units.py ci/download_exe.py
             echo "syntax OK"

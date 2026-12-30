@@ -13,6 +13,7 @@ Inspired by RBTray (https://github.com/benbuck/rbtray).
 
 用法:
     双击 PyTray.exe（打包版）或 PyTray.lnk（源码运行）
+    python    pytray.py --exit       # 请求同一用户、同一会话的实例恢复窗口并退出
     pythonw.exe pytray.py [热键]     # 无控制台窗口运行
     python    pytray.py [热键]       # 带控制台运行(便于看报错)
 
@@ -29,6 +30,18 @@ import threading
 import time
 import ctypes
 from ctypes import wintypes
+
+import exit_request
+
+
+def _handle_exit(args: list[str]) -> None:
+    if "--exit" in args:
+        raise SystemExit(exit_request.request_exit() if args == ["--exit"] else 2)
+
+
+# Avoid loading the GUI, keyboard hook libraries or settings in a command client.
+if __name__ == "__main__":
+    _handle_exit(sys.argv[1:])
 
 import customtkinter as ctk
 from tkinter import Frame, Misc, font as tkfont
@@ -107,6 +120,7 @@ _LANGS = {
         "tray_quit": "退出 PyTray",
         "tray_title": "PyTray — {} 收起当前窗口",
         "already_running": "PyTray 已在运行（单击右下角托盘图标可打开主界面）。\n本次启动将退出。",
+        "instance_error": "无法创建本会话的 PyTray 控制通道。请检查权限，或稍后重试。",
         "bad_hotkey": "热键写法不合法:\n{}\n\n{}",
         "mark": "重命名 / 标记",
         "mark_title": "标记窗口",
@@ -154,6 +168,7 @@ _LANGS = {
         "tray_quit": "Quit PyTray",
         "tray_title": "PyTray — {} to tray",
         "already_running": "PyTray is already running (click the tray icon).\nThis instance will exit.",
+        "instance_error": "Cannot create the PyTray control channel for this session. Check permissions or try again.",
         "bad_hotkey": "Invalid hotkey:\n{}\n\n{}",
         "mark": "Rename / Mark",
         "mark_title": "Mark Window",
@@ -280,6 +295,9 @@ _dot_imgs: dict = {}           # 色点 CTkImage 缓存（按颜色）
 _mark_dlg = None               # 当前打开的标记对话框（同时只开一个）
 _TEST_HWND = 0                 # 测试旁路目标窗口，0 = 正常走前台窗口
 _lock = threading.Lock()
+_exit_handle = None
+_quitting = False
+_hiding: set[int] = set()  # Workers between starting a hide and registering its icon.
 _ui_queue: queue.Queue = queue.Queue()
 
 current_hotkey = DEFAULT_HOTKEY
@@ -320,12 +338,20 @@ def _ui(fn) -> None:
 
 
 def _poll_ui() -> None:
+    if _exit_handle and exit_request.requested(_exit_handle):
+        quit_app()
+        return
     try:
-        while True:
-            _ui_queue.get_nowait()()
-    except queue.Empty:
-        pass
-    root.after(50, _poll_ui)
+        while not _quitting:
+            try:
+                callback = _ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            callback()
+    finally:
+        # Tk reports callback errors. Keep subsequent exit requests reachable.
+        if not _quitting:
+            root.after(50, _poll_ui)
 
 
 def _sleep(sec: float) -> None:
@@ -502,12 +528,31 @@ def minimize_foreground() -> None:
 
 def _tray_window(hwnd: int) -> None:
     """收起窗口的慢速部分，minimize_foreground 的工作线程目标。"""
+    with _lock:
+        if _quitting or hwnd in _hiding or hwnd in _window_icons:
+            return
+        _hiding.add(hwnd)
+    try:
+        _hide_and_register(hwnd)
+    except Exception:
+        with _lock:
+            _window_icons.pop(hwnd, None)
+        if user32.IsWindow(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.ShowWindow(hwnd, SW_SHOW)
+        raise
+    finally:
+        with _lock:
+            _hiding.discard(hwnd)
+
+
+def _hide_and_register(hwnd: int) -> None:
     # 先最小化再隐藏(RBTray 同款顺序，保证任务栏/窗口状态机干净)
     user32.ShowWindow(hwnd, SW_MINIMIZE)
     user32.ShowWindow(hwnd, SW_HIDE)
 
     def on_restore(_icon=None, _item=None):
-        restore_window(hwnd)
+        _ui(lambda: restore_window(hwnd))
 
     def on_close(_icon=None, _item=None):
         close_hidden_window(hwnd)
@@ -543,7 +588,7 @@ def restore_window(hwnd: int) -> None:
         icon = _window_icons.pop(hwnd, None)
     if not icon:
         return  # A stale row must never show an unrelated window.
-    icon.stop()
+    _stop_icon(icon)
     if not user32.IsWindow(hwnd):
         _ui(_refresh_windows_list)
         return  # 窗口已销毁(进程退出了)，仅清掉图标
@@ -633,26 +678,56 @@ def _janitor() -> None:
 
 def quit_app(icon=None, _item=None) -> None:
     """退出并恢复所有被收起的窗口（RBTray 同款行为）。"""
+    global _quitting
     with _lock:
+        if _quitting:
+            return
+        _quitting = True
+    _finish_quit()
+
+
+def _stop_icon(icon) -> None:
+    try:
+        icon.stop()
+    except Exception:
+        # A broken tray backend must not strand this or subsequent windows.
+        pass
+
+
+def _finish_quit() -> None:
+    # Keep Tk responsive while a worker finishes hiding a window. New hides
+    # cannot start after the flag is set. Restores are serialized on Tk.
+    with _lock:
+        if _hiding:
+            root.after(50, _finish_quit)
+            return
         pairs = list(_window_icons.items())
         _window_icons.clear()
     for hwnd, ic in pairs:
-        ic.stop()
+        _stop_icon(ic)
         if user32.IsWindow(hwnd) and not user32.IsWindowVisible(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
             user32.ShowWindow(hwnd, SW_SHOW)
             user32.SetForegroundWindow(hwnd)
-    _unregister_hotkey()
-    if app_icon:
-        app_icon.stop()
-    os._exit(0)  # 各线程各有消息循环，直接退最可靠
+    try:
+        _unregister_hotkey()
+    finally:
+        if app_icon:
+            _stop_icon(app_icon)
+        os._exit(0)  # 各线程各有消息循环，直接退最可靠
 
 
 def _acquire_single_instance() -> bool:
     """互斥锁防多开：热键被注册两遍会导致一次按键触发两次。"""
-    kernel32.CreateMutexW(None, False, "PyTray_Singleton")
+    global _exit_handle
+    ctypes.set_last_error(0)
+    mutex = kernel32.CreateMutexW(None, False, "PyTray_Singleton")
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         return False
+    # The process keeps both handles until exit, including during window recovery.
+    _exit_handle = exit_request.listen()
     return True
 
 
@@ -1141,7 +1216,7 @@ def _apply_lang(label: str) -> None:
     if app_icon:
         app_icon.menu = pystray.Menu(
             pystray.MenuItem(_("tray_open"), lambda *_: _ui(show_main_window), default=True),
-            pystray.MenuItem(_("tray_quit"), quit_app),
+            pystray.MenuItem(_("tray_quit"), lambda *_: _ui(quit_app)),
         )
         app_icon.title = _("tray_title", current_hotkey)
     _refresh_windows_list()
@@ -1288,7 +1363,7 @@ def _build_tray() -> None:
         title=_("tray_title", current_hotkey),
         menu=pystray.Menu(
             pystray.MenuItem(_("tray_open"), lambda *_: _ui(show_main_window), default=True),
-            pystray.MenuItem(_("tray_quit"), quit_app),
+            pystray.MenuItem(_("tray_quit"), lambda *_: _ui(quit_app)),
         ),
     )
     app_icon.run_detached()
@@ -1307,10 +1382,6 @@ def main() -> None:
         except ValueError:
             _TEST_HWND = 0
 
-    if not _acquire_single_instance():
-        _alert(_("already_running"))
-        sys.exit(1)
-
     arg = sys.argv[1].strip() if len(sys.argv) > 1 else None
     saved = config.get("hotkey")
     hotkey = arg or saved or DEFAULT_HOTKEY
@@ -1320,6 +1391,14 @@ def main() -> None:
     except ValueError as err:
         _alert(_("bad_hotkey", hotkey, err))
         sys.exit(2)
+    try:
+        acquired = _acquire_single_instance()
+    except OSError:
+        _alert(_("instance_error"))
+        sys.exit(3)
+    if not acquired:
+        _alert(_("already_running"))
+        sys.exit(1)
     current_hotkey = hotkey
 
     free, why = probe_hotkey(mods, vk)

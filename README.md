@@ -25,7 +25,7 @@
 PyTray 的核心行为（热键收窗口、托盘图标恢复、退出时恢复全部窗口、使用窗口自身图标等）
 均以 RBTray 为蓝本，用 Python 独立重写，未使用其任何代码。向原作者致敬。
 
-比对 RBTray `c458a72`，PyTray 沿用热键方式，可将组合键设为 `Ctrl+Alt+Down`。支持从任一 PyTray 托盘图标退出并恢复所有窗口。未加载 RBHook.dll，未提供右键最小化、Shift 右键标题栏和 `--exit` 命令。
+对照 [RBTray c458a72](https://github.com/benbuck/rbtray/blob/c458a72b30c2b2d9b2733a64d991c3b698faa3f6/README.md#exiting)，PyTray 支持 `--exit` 和从任一 PyTray 托盘图标退出，可将热键设为 `Ctrl+Alt+Down`。未加载 RBHook.dll，未提供右键最小化和 Shift 右键标题栏手势。
 
 ## 功能
 
@@ -83,6 +83,14 @@ venv\Scripts\pythonw.exe pytray.py
 热键写法：`修饰键+修饰键+主键`，如 `alt+shift+f9`、`ctrl+alt+down`、`ctrl+alt+t`。
 
 命令行临时指定热键（一次性，不写入配置）：`PyTray.exe ctrl+alt+t`
+
+### 命令行安全退出
+
+单独运行 `PyTray.exe --exit` 或 `python pytray.py --exit`。命令不会打开窗口、注册热键或读取设置。正在运行的实例收到请求后，先恢复所有隐藏窗口再退出。请使用同一 Windows 账号、同一登录会话和相同权限运行。同一会话中不同安装目录共用一个实例。旧版请从托盘菜单退出。
+
+返回码 `0` 表示请求已发送，恢复和退出会异步完成。`1` 表示没有兼容实例，`2` 表示带有多余参数，`3` 表示系统或权限错误。窗口无响应时恢复可能延迟。命令不会按进程名强制终止程序。
+
+实现参考 Microsoft Learn 的[内核对象命名空间](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)和[同步对象访问权限](https://learn.microsoft.com/en-us/windows/win32/sync/synchronization-object-security-and-access-rights)。
 
 > **探测局限**：能检出 RegisterHotKey 类占用；AutoHotkey 等低级键盘钩子类热键
 > 无法被任何 Windows API 枚举，只能实际按键观察有无双重响应。

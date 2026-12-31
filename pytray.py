@@ -30,6 +30,7 @@ import threading
 import time
 import ctypes
 from ctypes import wintypes
+from dataclasses import dataclass
 
 import exit_request
 
@@ -371,10 +372,25 @@ def _sleep(sec: float) -> None:
 
 
 # ---------------------------------------------------------------- 窗口工具
-def _window_title(hwnd: int) -> str:
+def _read_window_title(hwnd: int) -> str | None:
+    """Distinguish an empty caption from a failed read of a closing window."""
     buf = ctypes.create_unicode_buffer(512)
-    user32.GetWindowTextW(hwnd, buf, 512)
-    return buf.value or _("no_title")
+    ctypes.set_last_error(0)
+    if not user32.GetWindowTextW(hwnd, buf, len(buf)) and ctypes.get_last_error():
+        return None
+    # The fixed WCHAR buffer may end between the halves of a surrogate pair.
+    # Keep the caption valid for both the tray and Tk's UTF-8 bridge.
+    return buf.value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "ignore")
+
+
+def _window_title(hwnd: int) -> str:
+    return _read_window_title(hwnd) or _("no_title")
+
+
+def _tray_tooltip(text: str) -> str:
+    # NOTIFYICONDATAW.szTip holds 128 WCHARs including the terminator.
+    # A code point outside the BMP occupies two slots.
+    return text.encode("utf-16-le", "replace")[:254].decode("utf-16-le", "ignore")
 
 
 # 12 个预设色标（Win11 系统色盘取色，深浅底均可见）
@@ -605,7 +621,7 @@ def _hide_and_register(hwnd: int) -> None:
     icon = pystray.Icon(
         name=f"pytray-{hwnd}",
         icon=img,
-        title=_display_name(hwnd),
+        title=_tray_tooltip(_display_name(hwnd)),
         menu=menu,
     )
     if _quitting or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
@@ -758,22 +774,50 @@ def _sweep_ghost_keys() -> None:
                 pass  # 注入失败也无妨，状态表已清
 
 
+def _title_target(hwnd: int, icon) -> bool:
+    """Called with _lock held before reading a caption and again before display."""
+    return (_window_icons.get(hwnd) is icon and hwnd not in _restoring
+            and hwnd not in _hiding and not _quitting)
+
+
+def _check_tray_windows() -> None:
+    """Keep the existing cleanup cadence. Read captions outside the state lock."""
+    with _lock:
+        if _quitting:
+            return
+        stale = [hwnd for hwnd in _window_icons if hwnd not in _restoring
+                 and (not user32.IsWindow(hwnd) or user32.IsWindowVisible(hwnd))]
+        icons = [_window_icons.pop(hwnd) for hwnd in stale]
+        for h in stale:
+            if not user32.IsWindow(h):
+                _window_marks.pop(h, None)
+        hidden = list(_window_icons.items())
+    for icon in icons:
+        _stop_icon(icon)
+    if icons:
+        _ui(_refresh_windows_list)
+
+    updates = []
+    for hwnd, icon in hidden:
+        with _lock:
+            if not _title_target(hwnd, icon):
+                continue
+        try:
+            title = _read_window_title(hwnd)
+        except (OSError, ValueError):
+            continue
+        if title is not None:
+            updates.append((hwnd, icon, title))
+    if updates:
+        _ui(lambda: _apply_tray_titles(updates))
+
+
 def _janitor() -> None:
-    """窗口自行退出或自行重新显示时，摘掉残留托盘图标；顺带清扫幽灵按键。"""
+    """清理失效图标、同步仍收起的窗口标题，顺带清扫幽灵按键。"""
     while True:
         _sleep(15)
         _sweep_ghost_keys()
-        with _lock:
-            stale = [hwnd for hwnd in _window_icons if hwnd not in _restoring
-                     and (not user32.IsWindow(hwnd) or user32.IsWindowVisible(hwnd))]
-            icons = [_window_icons.pop(hwnd) for hwnd in stale]
-            for h in stale:
-                if not user32.IsWindow(h):
-                    _window_marks.pop(h, None)  # 窗口已销毁，临时标记随之清除
-        for icon in icons:
-            _stop_icon(icon)
-        if icons:
-            _ui(_refresh_windows_list)
+        _check_tray_windows()
 
 
 def quit_app(icon=None, _item=None) -> None:
@@ -1053,7 +1097,7 @@ def _set_window_mark(hwnd: int, name: "str | None", color: "str | None") -> bool
         else:
             _window_marks.pop(hwnd, None)
     if icon is not None:
-        icon.title = _display_name(hwnd)
+        icon.title = _tray_tooltip(_display_name(hwnd))
         img = _window_icon_image(hwnd)
         if color:
             img = _apply_color_ring(img, color)
@@ -1204,13 +1248,60 @@ def _open_mark_dialog(hwnd: int) -> None:
     win.after(80, win.grab_set)  # 延迟抓焦点，规避 Toplevel 刚创建时 grab 失败
 
 
-_rows = {}
+@dataclass
+class _WindowRow:
+    row: "ctk.CTkFrame"
+    label: "ctk.CTkLabel"
+    title: str
+    alias: str
+
+    @property
+    def name(self) -> str:
+        return (self.alias or self.title).replace("\n", " ").replace("\r", " ")
+
+    def matches(self, needle: str) -> bool:
+        return needle in self.title.casefold() or needle in self.alias.casefold()
+
+
+_rows: dict[int, _WindowRow] = {}
+
+
+def _apply_tray_titles(updates) -> None:
+    """Apply one snapshot on Tk's thread, keeping marks and focused controls."""
+    if _quitting:
+        return
+    needle = find_var.get().strip().casefold()
+    refilter = False
+    for hwnd, icon, caption in updates:
+        with _lock:
+            if not _title_target(hwnd, icon):
+                continue
+            alias = _window_marks.get(hwnd, {}).get("name") or ""
+        if not user32.IsWindow(hwnd) or user32.IsWindowVisible(hwnd):
+            continue
+        title = caption or _("no_title")
+        tip = _tray_tooltip(alias or title)
+        try:
+            if icon.title != tip:
+                icon.title = tip
+        except (OSError, ValueError):
+            pass  # A tray backend failure must not prevent updating the list.
+        entry = _rows.get(hwnd)
+        if entry is None or (entry.title, entry.alias) == (title, alias):
+            continue
+        previous = entry.name
+        matched = entry.matches(needle)
+        entry.title, entry.alias = title, alias
+        refilter |= matched != entry.matches(needle)
+        if entry.name != previous:
+            _fit_title(entry.label, entry.name, entry.label.winfo_width())
+    if refilter:
+        _filter_rows()
 
 
 def _matches(query: str) -> list[int]:
     needle = query.strip().casefold()
-    return [hwnd for hwnd, (_, title, alias) in _rows.items()
-            if needle in title.casefold() or needle in alias.casefold()]
+    return [hwnd for hwnd, entry in _rows.items() if entry.matches(needle)]
 
 
 def _focus_search(event) -> str:
@@ -1238,10 +1329,10 @@ def _filter_rows(*unused) -> None:
     search_help.configure(text=_("single" if unique else "search_help"))
     clear_btn.configure(state="normal" if query else "disabled")
     empty_label.pack_forget()
-    for hwnd, (row, title, alias) in _rows.items():
-        row.pack_forget()
+    for hwnd, entry in _rows.items():
+        entry.row.pack_forget()
         if hwnd in matches:
-            row.pack(fill="x", padx=4, pady=1)
+            entry.row.pack(fill="x", padx=4, pady=1)
     if total and not matches:
         empty_label.pack(pady=16)
 
@@ -1270,7 +1361,6 @@ def _refresh_windows_list() -> None:
         title = _window_title(hwnd)
         alias = mark.get("name") or ""
         row = ctk.CTkFrame(list_frame, fg_color="transparent", corner_radius=6)
-        _rows[hwnd] = (row, title, alias)
         # The hide worker already acquired the image. Avoid synchronous
         # WM_GETICON requests from Tk while an application is unresponsive.
         pil = getattr(tray, "icon", None)
@@ -1299,11 +1389,12 @@ def _refresh_windows_list() -> None:
             actions.append(button)
         for button in reversed(actions):
             button.pack(side="right", padx=(0, 6), pady=8)
-        name = (alias or title).replace("\n", " ").replace("\r", " ")
-        title_lbl = ctk.CTkLabel(row, text=name, width=1, anchor="w", font=FONT_BODY, text_color=TEXT_1)
+        title_lbl = ctk.CTkLabel(row, text="", width=1, anchor="w", font=FONT_BODY, text_color=TEXT_1)
+        entry = _rows[hwnd] = _WindowRow(row, title_lbl, title, alias)
+        title_lbl.configure(text=entry.name)
         title_lbl.pack(side="left", padx=8, fill="x", expand=True)
-        Misc.bind(title_lbl, "<Configure>", lambda e, l=title_lbl, n=name:
-                       _fit_title(l, n, e.width), add=True)
+        Misc.bind(title_lbl, "<Configure>", lambda e, item=entry:
+                  _fit_title(item.label, item.name, e.width), add=True)
         clickable.append(title_lbl)
         for w in row.winfo_children() + [row]:  # CTkFrame 无 hover，用事件模拟
             w.bind("<Enter>", lambda e, r=row: r.configure(fg_color=ROW_HOVER))

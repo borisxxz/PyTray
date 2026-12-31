@@ -10,7 +10,7 @@ A small utility that minimizes any window to the system tray with a hotkey —
 a lightweight Python reimagining of RBTray. Ships with a modern dark UI,
 Chinese/English switching, custom hotkeys, and a live tray-window manager.
 
-Search by original title or temporary name.
+Search by the latest window title or temporary name.
 
 <details><summary>Previous interface</summary>
 
@@ -31,10 +31,13 @@ code. Full credit and thanks to the original authors.
 
 PyTray follows [RBTray c458a72](https://github.com/benbuck/rbtray/blob/c458a72b30c2b2d9b2733a64d991c3b698faa3f6/README.md#exiting) for `--exit` and quitting from any PyTray icon. You can set the hotkey to `Ctrl+Alt+Down`. The two mouse shortcuts that depend on RBHook.dll remain unavailable.
 
+PyTray follows [RBTray's tray title refresh](https://github.com/benbuck/rbtray/blob/c458a72b30c2b2d9b2733a64d991c3b698faa3f6/RBTray.cpp#L171-L188) using the existing window cleanup cycle. It doesn't intercept right-clicks.
+
 ## Features
 
 - **Tray hotkey**: `Alt+Shift+F9` (default) sends the foreground window to the
   tray — no taskbar residue, with the window's **own icon** and title
+- **Title updates**. About every 15 seconds, PyTray checks the titles of windows it has hidden. Changes appear in the tray tooltip and window list. Aliases take priority and color marks stay in place. Search still matches the latest title, including text beyond the shortened tooltip.
 - **Restore / close**: click the tray icon to restore; the main window lists
   every hidden window with one-click restore/close
 - **Custom hotkey**: press "Change Hotkey" then any combo; conflicts with

@@ -223,7 +223,8 @@ class TestCapture(unittest.TestCase):
 class TestWindowFilter(unittest.TestCase):
     def setUp(self):
         state = patch.multiple(pytray, _rows={
-            1: (Mock(), "Weekly Report", "周报"), 2: (Mock(), "Weekly plan", "Straße"),
+            1: pytray._WindowRow(Mock(), Mock(), "Weekly Report", "周报"),
+            2: pytray._WindowRow(Mock(), Mock(), "Weekly plan", "Straße"),
         }, capture_btn=Mock(), find_var=Mock(), badge_lbl=Mock(), search_help=Mock(),
             clear_btn=Mock(), empty_label=Mock(), create=True)
         state.start()
@@ -296,6 +297,174 @@ class TestWindowFilter(unittest.TestCase):
         self.assertEqual(pytray._ellipsize("a" * 500, font, 15), "a" * 14 + "…")
         self.assertLessEqual(font.measure.call_count, 11)
         self.assertEqual(pytray._ellipsize("abc", font, 3), "abc")
+
+
+class TestTrayTitles(unittest.TestCase):
+    def setUp(self):
+        self.icons = {h: Mock(title="Old") for h in (1, 2)}
+        self.rows = {h: pytray._WindowRow(Mock(), Mock(), "Old", "") for h in self.icons}
+        self.api = window_api()
+        self.read = Mock(return_value="New")
+        self.callbacks = []
+        state = patch.multiple(
+            pytray, create=True, _window_icons=self.icons, _window_marks={}, user32=self.api,
+            _rows=self.rows, _restoring=set(), _hiding=set(), _quitting=False, find_var=Mock(),
+            _ui=self.callbacks.append, _fit_title=Mock(), _filter_rows=Mock(),
+            _refresh_windows_list=Mock(), _window_icon_image=Mock(),
+        )
+        state.start()
+        self.addCleanup(state.stop)
+        pytray.find_var.get.return_value = "new"
+
+    def collect(self):
+        with patch.object(pytray, "_read_window_title", self.read):
+            pytray._check_tray_windows()
+
+    def apply(self):
+        for fn in self.callbacks:
+            fn()
+
+    def test_changed_titles_update_search_without_replacing_widgets(self):
+        def read(hwnd):
+            self.assertFalse(pytray._lock.locked())
+            return "New\n标题 " + str(hwnd)
+        self.read.side_effect = read
+        self.collect()
+        self.assertEqual(self.icons[1].title, "Old")
+        self.assertEqual(len(self.callbacks), 1)
+        self.apply()
+        self.assertEqual(self.icons[1].title, "New\n标题 1")
+        self.assertEqual(self.rows[1].name, "New 标题 1")
+        self.assertEqual(pytray._matches("标题"), [1, 2])
+        self.assertEqual(pytray._matches("Old"), [])
+        pytray._filter_rows.assert_called_once_with()
+        self.assertEqual(pytray._fit_title.call_count, 2)
+        pytray._refresh_windows_list.assert_not_called()
+        pytray._window_icon_image.assert_not_called()
+        self.api.ShowWindow.assert_not_called()
+        self.api.PostMessageW.assert_not_called()
+
+    def test_alias_set_after_read_wins_but_original_is_searchable(self):
+        self.collect()
+        mark = {"name": "私用", "color": "#887766"}
+        pytray._window_marks[1] = mark
+        self.rows[1].alias = "私用"
+        self.icons[1].title = "私用"
+        image = self.icons[1].icon
+        self.apply()
+        self.assertEqual(self.icons[1].title, "私用")
+        self.assertEqual(self.rows[1].name, "私用")
+        self.assertEqual(pytray._matches("私用"), [1])
+        self.assertEqual(pytray._matches("new"), [1, 2])
+        self.assertIs(self.icons[1].icon, image)
+        self.assertEqual(mark["color"], "#887766")
+        self.assertEqual(pytray._fit_title.call_count, 1)
+
+    def test_unchanged_titles_and_equivalent_filter_do_not_repaint(self):
+        from unittest.mock import PropertyMock
+        prop = PropertyMock(return_value="Old")
+        type(self.icons[1]).title = prop
+        self.read.side_effect = ["Old", "Updated"]
+        self.collect()
+        self.apply()
+        prop.assert_called_once_with()
+        self.assertEqual(self.icons[2].title, "Updated")
+        pytray._fit_title.assert_called_once()
+        pytray._filter_rows.assert_not_called()
+
+    def test_pending_restore_replacement_and_exit_ignore_queued_snapshot(self):
+        self.collect()
+        original = self.icons[1]
+        self.icons[1] = replacement = Mock(title="Replacement")
+        pytray._restoring.add(2)
+        self.apply()
+        self.assertEqual(original.title, "Old")
+        self.assertEqual(replacement.title, "Replacement")
+        self.assertEqual(self.icons[2].title, "Old")
+        self.icons[1] = original
+        pytray._restoring.clear()
+        pytray._quitting = True
+        self.apply()
+        self.assertEqual(original.title, "Old")
+        pytray._fit_title.assert_not_called()
+
+    def test_closed_or_visible_before_commit_is_left_for_cleanup(self):
+        self.collect()
+        self.api.IsWindow.side_effect = lambda h: h != 1
+        self.api.IsWindowVisible.side_effect = lambda h: h == 2
+        self.apply()
+        self.assertEqual(self.icons[1].title, "Old")
+        self.assertEqual(self.icons[2].title, "Old")
+        pytray._fit_title.assert_not_called()
+
+    def test_cleanup_keeps_marks_on_visible_windows_only(self):
+        self.api.IsWindow.side_effect = lambda h: h != 1
+        self.api.IsWindowVisible.side_effect = lambda h: h == 2
+        pytray._window_marks.update({1: {"name": "A"}, 2: {"name": "B"}})
+        icons = list(self.icons.values())
+        self.collect()
+        self.apply()
+        self.assertFalse(self.icons)
+        for icon in icons:
+            icon.stop.assert_called_once_with()
+        self.assertEqual(pytray._window_marks, {2: {"name": "B"}})
+        pytray._refresh_windows_list.assert_called_once_with()
+        self.read.assert_not_called()
+
+    def test_inflight_hide_and_restore_are_not_read(self):
+        pytray._hiding.add(1)
+        pytray._restoring.add(2)
+        self.collect()
+        self.read.assert_not_called()
+        self.assertFalse(self.callbacks)
+
+    def test_other_window_restored_mid_scan_is_not_read(self):
+        def read(hwnd):
+            pytray._restoring.add(2)
+            return "Changed"
+        self.read.side_effect = read
+        self.collect()
+        self.apply()
+        self.read.assert_called_once_with(1)
+        self.assertEqual(self.icons[2].title, "Old")
+
+    def test_failed_read_keeps_previous_title_and_empty_caption_localizes(self):
+        def read(hwnd, buf, size):
+            if hwnd == 1:
+                pytray.ctypes.set_last_error(5)
+            return 0
+        self.api.GetWindowTextW.side_effect = read
+        pytray._check_tray_windows()
+        self.apply()
+        self.assertEqual(self.icons[1].title, "Old")
+        self.assertEqual(self.rows[1].title, "Old")
+        self.assertEqual(self.icons[2].title, pytray._("no_title"))
+
+    def test_one_tray_failure_does_not_stop_other_titles_or_search(self):
+        from unittest.mock import PropertyMock
+        type(self.icons[1]).title = PropertyMock(side_effect=OSError("tray unavailable"))
+        self.collect()
+        self.apply()
+        self.assertEqual(self.icons[2].title, "New")
+        self.assertEqual(pytray._matches("new"), [1, 2])
+
+    def test_utf16_tooltip_limit_keeps_full_search_text(self):
+        self.read.return_value = "中" * 126 + "🚀 remaining"
+        self.collect()
+        self.apply()
+        self.assertEqual(self.icons[1].title, "中" * 126)
+        self.assertEqual(pytray._matches("remaining"), [1, 2])
+        self.assertEqual(pytray._tray_tooltip("x" * 125 + "🚀tail"), "x" * 125 + "🚀")
+
+    def test_buffer_truncation_keeps_valid_tk_text_and_next_title(self):
+        def read(hwnd, buf, size):
+            buf.value = "x" * (size - 2) + "\ud83d" if hwnd == 1 else "Another 🚀"
+            return len(buf.value)
+        self.api.GetWindowTextW.side_effect = read
+        pytray._check_tray_windows()
+        self.apply()
+        self.assertEqual(self.rows[1].name.encode("utf-8"), b"x" * 510)
+        self.assertEqual(self.rows[2].name, "Another 🚀")
 
 
 ORIGINAL_NAME = exit_request._name
